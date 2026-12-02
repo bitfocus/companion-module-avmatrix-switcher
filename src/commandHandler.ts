@@ -135,6 +135,61 @@ function buildKeyPressDataKeyType(params?: Record<string, unknown>): Buffer {
 	throw new Error('No valid key data to set')
 }
 
+/**
+ * VS0605E (SHARK S6) key-press command 0x0011 -- fixed 6 bytes:
+ *   Param_Vaild(4): Bit0 = Key_type, Bit1 = Key_param
+ *   Key_type(1)   : 1=Auto 2=Cut 3=FTB 4=Putter 5=Mute 6=RES 7=REC 8=STREAM
+ *   Key_param(1)  : Putter = 0~100 (percentage), every other key = 1
+ *
+ * Unlike 0617 (parameter index + 2-byte value) and H4K (Key_type + Key_val(2) + Key_pos),
+ * 0605 carries the key identity in Key_type itself, so keyMap stores Key_type enum values.
+ * The T-Bar is Key_type=4 (Putter) with a 0~100 percentage, not a 0~4095 raw value.
+ */
+const CCP_0605_KEY_TYPE_PUTTER = 4
+
+function buildKeyPressKeyParamData(params?: Record<string, unknown>): Buffer {
+	const tBarVal = params?.tBarVal as number | undefined
+	const keyVal = params?.keyVal as number | undefined
+	const tBarMax = (params?.tBarMax as number | undefined) ?? 100
+
+	let keyType: number
+	let keyParam: number
+
+	if (tBarVal !== undefined && tBarVal !== 0xffff) {
+		// Putter: convert the raw T-Bar value to the 0~100 percentage the device expects
+		keyType = CCP_0605_KEY_TYPE_PUTTER
+		const pct = tBarMax > 0 ? Math.round((tBarVal * 100) / tBarMax) : 0
+		keyParam = Math.min(Math.max(pct, 0), 100)
+	} else if (keyVal !== undefined && keyVal !== 0xffff) {
+		// Key_type is 1~8 on VS0605E. A keyMap entry of 0 means "this key does not exist on the
+		// device" (e.g. MIX/DIP/FREEZE/layer keys are dedicated commands here, not key presses).
+		// Throwing lets sendToDevice() catch it and return false instead of sending an invalid key.
+		if (keyVal < 1 || keyVal > 8) {
+			throw new Error(`Key_type ${keyVal} is not supported by VS0605E (valid range 1~8)`)
+		}
+		keyType = keyVal & 0xff
+		// Doc: Key_param is 1 for every key except Putter; allow an explicit override
+		const override = params?.keyParam as number | undefined
+		keyParam = override !== undefined ? override & 0xff : 1
+	} else {
+		throw new Error('No valid key data to set')
+	}
+
+	const data = Buffer.alloc(6)
+	// Both fields are always sent (Key_param defaults to 1), so both valid bits are set
+	data.writeUInt32BE(0x03, 0)
+	data.writeUInt8(keyType, 4)
+	data.writeUInt8(keyParam, 5)
+	return data
+}
+
+/** Key-press command code per layout: 0605 uses 0x0011, 0617 / H4K use 0x0010 */
+const KEY_PRESS_CMD: Record<KeyPressFormat, number> = {
+	index: 0x0010,
+	keytype: 0x0010,
+	keyparam: 0x0011,
+}
+
 export const DeviceCommands: Record<string, DeviceCommand> = {
 	// Button control command (PGM/PVW switching etc.)
 	KEY_PRESS: {
@@ -242,10 +297,18 @@ export function buildCommand(
 	params?: Record<string, unknown>,
 	options?: { keyPressFormat?: KeyPressFormat },
 ): { cmd: number; data: Buffer } {
-	// Key-press command: the Data layout depends on the protocol family
+	// Key-press command: both the Data layout and the command code depend on the protocol family
 	if (commandId === 'KEY_PRESS') {
-		const data = options?.keyPressFormat === 'keytype' ? buildKeyPressDataKeyType(params) : buildKeyPressData(params)
-		return { cmd: 0x0010, data }
+		const format = options?.keyPressFormat ?? 'index'
+		let data: Buffer
+		if (format === 'keytype') {
+			data = buildKeyPressDataKeyType(params)
+		} else if (format === 'keyparam') {
+			data = buildKeyPressKeyParamData(params)
+		} else {
+			data = buildKeyPressData(params)
+		}
+		return { cmd: KEY_PRESS_CMD[format], data }
 	}
 
 	const command = DeviceCommands[commandId]

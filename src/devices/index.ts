@@ -87,6 +87,7 @@ export function hasFeature(profile: DeviceProfile, feature: DeviceFeatureKey): b
 /** action / feedback / preset id -> feature group; unknown ids count as system. */
 const FEATURE_ID_RULES: Array<[RegExp, DeviceFeatureKey]> = [
 	[/^pip\d/, 'pip'],
+	[/^pop/, 'pop'],
 	[/^luma/, 'luma'],
 	[/^chroma/, 'chroma'],
 	[/^dsk/, 'dsk'],

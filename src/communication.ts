@@ -224,6 +224,60 @@ export class UDPParser {
 	}
 }
 
+/**
+ * Explain WHY a packet failed UDPParser.parse, using structural numbers only.
+ * Raw payload hex stays behind LOG_RAW_PACKETS (release builds must not dump packets),
+ * but lengths / command codes / checksums are safe to print and are what diagnose
+ * "the device is on the LAN yet never shows up in a scan".
+ */
+export function diagnosePacket(data: Buffer): string {
+	if (data.length < 29) return `too short: ${data.length}B, minimum is 29B`
+	const head = data.readUInt16BE(0)
+	const packetLength = data.readUInt16BE(4)
+	if (packetLength !== data.length) {
+		return `length mismatch: header Length=${packetLength}B but actually received ${data.length}B (head=0x${head.toString(16)})`
+	}
+	const dataLength = data.readUInt16BE(23)
+	if (dataLength !== packetLength - 29) {
+		return `Data_Length mismatch: field=${dataLength} but expected ${packetLength - 29} (Length-29)`
+	}
+	const checksumOffset = 25 + dataLength
+	if (checksumOffset + 2 > data.length) return `checksum field out of range at offset ${checksumOffset}`
+	const checksum = data.readUInt16BE(checksumOffset)
+	let calculated = 0
+	for (let i = 0; i < checksumOffset; i++) calculated += data[i]
+	if (checksum !== (calculated & 0xffff)) {
+		return `checksum mismatch: packet=0x${checksum.toString(16)} calculated=0x${(calculated & 0xffff).toString(16)}`
+	}
+	return `structurally valid (head=0x${head.toString(16)}, ${data.length}B) - rejected elsewhere`
+}
+
+/** Short structural summary of any packet, safe to log without exposing the payload */
+export function summarizePacket(data: Buffer): string {
+	if (data.length < 25) return `${data.length}B (shorter than the 25B header)`
+	const head = data.readUInt16BE(0)
+	const ver = data.readUInt16BE(2)
+	const len = data.readUInt16BE(4)
+	const type = data.readUInt8(16)
+	const cmd = data.readUInt16BE(17)
+	const dataLen = data.readUInt16BE(23)
+	return `head=0x${head.toString(16)} ver=0x${ver.toString(16)} Length=${len} Pack_Type=${type} CMD=0x${cmd.toString(16).padStart(4, '0')} Data_Length=${dataLen} (actual ${data.length}B)`
+}
+
+/**
+ * Compute the subnet-directed broadcast address (e.g. 172.19.2.162/24 -> 172.19.2.255).
+ * Diagnostic only: the scan still sends to 255.255.255.255 exactly as before. Printing this
+ * helps tell whether a device sits in a subnet that the limited broadcast cannot reach.
+ */
+function directedBroadcastOf(ip: string, netmask: string): string {
+	const toInt = (s: string): number => s.split('.').reduce((n, o) => ((n << 8) + Number(o)) >>> 0, 0) >>> 0
+	const ipInt = toInt(ip)
+	const maskInt = toInt(netmask)
+	if (!ipInt || !maskInt) return 'n/a'
+	const b = (ipInt | (~maskInt >>> 0)) >>> 0
+	return [(b >>> 24) & 255, (b >>> 16) & 255, (b >>> 8) & 255, b & 255].join('.')
+}
+
 export interface CommunicationOptions {
 	host: string
 	port: number
@@ -232,6 +286,13 @@ export interface CommunicationOptions {
 	heartbeatInterval?: number
 	/** Liveness probe command for families without a heartbeat (empty Data), e.g. H4K 0x0001 */
 	probeCommand?: number
+	/**
+	 * Let probeCommand win over the 0xEEEE MAC heartbeat.
+	 * Needed by 0605 and H4K, whose command sets have no usable 0xEEEE: a scanned device still
+	 * answers discovery but never answers the heartbeat, so it would be wrongly marked offline.
+	 * Defaults to false, keeping the original priority (MAC -> 0xEEEE) for 0617.
+	 */
+	probeOverridesHeartbeat?: boolean
 	/** Report packets (Pack_Type=2) are already handled by onReport; skip the generic onData path (H4K) */
 	skipReportDataCallback?: boolean
 	onLog?: (level: 'info' | 'error' | 'debug' | 'warn', message: string) => void
@@ -400,6 +461,7 @@ export class CommunicationManager {
 				await this.udp.send(packet)
 				return true
 			}
+			this.log('error', `[Send] UDP socket not available for cmd 0x${cmd.toString(16).padStart(4, '0')}`)
 			return false
 		} catch (error) {
 			this.log('error', `Send failed: ${(error as Error).message}`)
@@ -442,23 +504,39 @@ export class CommunicationManager {
 		const scanPort = this.options.scanPort || 7000
 		const interfaceAddrs = this.getInterfaceAddresses()
 
-		this.log('debug', '========================================')
-		this.log('debug', '[Scan] Starting device discovery')
-		this.log('debug', `[Scan] Scan port: ${scanPort}`)
-		this.log('debug', `[Scan] Detected ${interfaceAddrs.length} IPv4 interface(s):`)
+		this.log('info', '========================================')
+		this.log('info', '[Scan] Starting device discovery')
+		this.log('info', `[Scan] Scan port: ${scanPort}, broadcast target: 255.255.255.255, rounds: 4 (1s apart)`)
+		this.log('info', `[Scan] Detected ${interfaceAddrs.length} IPv4 interface(s):`)
 		for (const iface of interfaceAddrs) {
-			this.log('debug', `[Scan]   [${iface.iface}] ${iface.address}`)
+			this.log('info', `[Scan]   [${iface.iface}] ${iface.address}`)
+		}
+		// Extra NIC detail (netmask + subnet-directed broadcast) to diagnose broadcast reachability
+		for (const [name, addrs] of Object.entries(os.networkInterfaces())) {
+			if (!addrs) continue
+			for (const a of addrs) {
+				if (a.family !== 'IPv4' || a.internal) continue
+				this.log(
+					'info',
+					`[Scan]   NIC [${name}] ${a.address} netmask=${a.netmask} cidr=${a.cidr ?? '?'} subnet-broadcast=${directedBroadcastOf(a.address, a.netmask)}`,
+				)
+			}
 		}
 		if (interfaceAddrs.length === 0) {
 			this.log('error', '[Scan] No valid IPv4 network interfaces found!')
 		}
-		this.log('debug', '========================================')
+		this.log('info', '========================================')
 
 		this.discoveredDevices.clear()
 
 		// Reference host app: one socket per interface, bound to the interface IP with a system-assigned port;
 		// every socket broadcasts to 255.255.255.255:7000
 		return new Promise((resolve) => {
+			// Scan diagnostics: count every packet received so "device is on the LAN but the scan
+			// finds nothing" can be told apart from "packets arrive but are rejected".
+			const stats = { received: 0, invalid: 0, nonDiscovery: 0, discovery: 0 }
+			const otherCmds = new Map<number, number>()
+			const seenHosts = new Set<string>()
 			// Safety timeout: a bind callback that never fires must not leave the Promise pending forever
 			let settled = false
 			const finish = () => {
@@ -466,6 +544,30 @@ export class CommunicationManager {
 				settled = true
 				clearTimeout(timeoutHandle)
 				this.scanFinish = undefined
+				// Always print the tally at info level: this is the primary scan diagnostic
+				this.log(
+					'info',
+					`[Scan] Tally: received=${stats.received} discovery(0xFFFF)=${stats.discovery} ` +
+						`otherCmd=${stats.nonDiscovery} invalid=${stats.invalid} ` +
+						`uniqueHosts=${seenHosts.size} listedDevices=${this.discoveredDevices.size}`,
+				)
+				if (otherCmds.size > 0) {
+					const detail = Array.from(otherCmds.entries())
+						.map(([c, n]) => `0x${c.toString(16).padStart(4, '0')}x${n}`)
+						.join(', ')
+					this.log('info', `[Scan] Non-discovery CMDs seen: ${detail}`)
+				}
+				if (seenHosts.size > 0) {
+					this.log('info', `[Scan] Hosts that sent anything: ${Array.from(seenHosts).join(', ')}`)
+				}
+				if (stats.received === 0) {
+					this.log(
+						'warn',
+						'[Scan] ZERO packets received on every interface. Either the broadcast never reached the device ' +
+							'or its reply never came back. Check: same subnet/VLAN, Windows firewall blocking inbound UDP 7000, ' +
+							'AP/client isolation, or a device that answers unicast only (manual IP works, broadcast does not).',
+					)
+				}
 				resolve()
 			}
 			this.scanFinish = finish
@@ -490,12 +592,20 @@ export class CommunicationManager {
 				const sockets: dgram.Socket[] = this.scanSockets
 
 				const onMessage = (msg: Buffer, rinfo: dgram.RemoteInfo) => {
-					this.log('debug', `[Scan] Discovery response from ${rinfo.address}:${rinfo.port}, size=${msg.length} bytes`)
+					stats.received++
+					seenHosts.add(rinfo.address)
+					// Log EVERY packet at info level, including ones about to be rejected, so a
+					// silent drop can never hide a responding device again.
+					this.log(
+						'info',
+						`[Scan] Packet #${stats.received} from ${rinfo.address}:${rinfo.port} - ${summarizePacket(msg)}`,
+					)
 					if (LOG_RAW_PACKETS) this.log('debug', `[Scan] Response hex: ${msg.toString('hex')}`)
 
 					const parsed = UDPParser.parse(msg)
 					if (!parsed) {
-						this.log('warn', '[Scan] Invalid discovery response - parse failed')
+						stats.invalid++
+						this.log('warn', `[Scan] REJECTED packet from ${rinfo.address}: ${diagnosePacket(msg)}`)
 						return
 					}
 
@@ -506,12 +616,33 @@ export class CommunicationManager {
 
 					// A discovery response must be a cmd=0xFFFF reply
 					if (parsed.cmd !== 0xffff) {
-						this.log('debug', `[Scan] Ignoring non-discovery response cmd=0x${parsed.cmd.toString(16)}`)
+						stats.nonDiscovery++
+						otherCmds.set(parsed.cmd, (otherCmds.get(parsed.cmd) ?? 0) + 1)
+						// Per-packet detail stays at debug; only the tally / discovered devices are worth info level
+						this.log(
+							'debug',
+							`[Scan] Not a discovery reply: CMD=0x${parsed.cmd.toString(16).padStart(4, '0')} Pack_Type=${parsed.type} from ${rinfo.address} (ignored for the device list)`,
+						)
 						return
 					}
+					stats.discovery++
 
 					// Log every parsed field to make model identification issues easier to diagnose
 					const deviceInfo = UDPParser.parseDeviceInfo(parsed.data)
+					// parseDeviceInfo needs 53 bytes; a shorter payload silently yields an empty info
+					// object, which used to look like "model is empty" with no explanation.
+					if (parsed.data.length < 53) {
+						this.log(
+							'warn',
+							`[Scan] Discovery payload too short: ${parsed.data.length}B from ${rinfo.address}, need 53B to read model/MAC. Fields cannot be decoded.`,
+						)
+					}
+					// Key identification fields at debug level: the tally and "Device discovered" line carry
+					// the info-level summary, per-packet dumps would flood the log during a scan
+					this.log(
+						'debug',
+						`[Scan] Device info from ${rinfo.address}: model="${deviceInfo.model ?? ''}" productType=${deviceInfo.productType ?? 0} (${getProductTypeName(deviceInfo.productType ?? 0)}) name="${deviceInfo.name ?? ''}" mac=${deviceInfo.mac ?? ''} sn="${deviceInfo.sn ?? ''}" payload=${parsed.data.length}B`,
+					)
 					this.log('debug', `[Scan] Parsed device info (payload ${parsed.data.length} bytes):`)
 					this.log('debug', `[Scan]   vendor      = "${deviceInfo.vendor ?? ''}"`)
 					this.log('debug', `[Scan]   productName = "${deviceInfo.name ?? ''}"`)
@@ -546,10 +677,10 @@ export class CommunicationManager {
 
 					const deviceKey = device.sn || rinfo.address
 					if (!this.discoveredDevices.has(deviceKey)) {
-						// Log only on first discovery, so repeated replies do not flood the log
+						// First discovery: info level so every scanned device is visible in the log
 						this.log(
-							'debug',
-							`[Scan] Device discovered: host=${device.host}, model=${device.model}, name=${device.name}, sn=${device.sn}, mac=${device.mac}`,
+							'info',
+							`[Scan] Device discovered: host=${device.host} model="${device.model}" productType=${device.productType} name="${device.name}" mac=${device.mac} sn="${device.sn}" udpType=${device.udpType}`,
 						)
 					} else {
 						this.log('debug', `[Scan] Duplicate discovery response ignored: host=${device.host}, sn=${device.sn}`)
@@ -583,9 +714,16 @@ export class CommunicationManager {
 
 						// Bind to the interface IP with a system-assigned port (same as the host app)
 						sock.bind(0, iface.address, () => {
-							const addr = sock.address()
-							this.log('debug', `Socket bound to [${iface.iface}] ${addr.address}:${addr.port}`)
-							sock.setBroadcast(true)
+							// A scan timeout / abort can close the socket before this callback runs; address() and
+							// setBroadcast() then throw (ERR_SOCKET_DGRAM_NOT_RUNNING) synchronously inside the
+							// callback, which would escape as an uncaught exception. Guard them and keep the round going.
+							try {
+								const addr = sock.address()
+								this.log('debug', `Socket bound to [${iface.iface}] ${addr.address}:${addr.port}`)
+								sock.setBroadcast(true)
+							} catch (error) {
+								this.log('debug', `Socket [${iface.iface}] closed before bind completed: ${(error as Error).message}`)
+							}
 							boundCount++
 
 							// All sockets are bound, start sending
@@ -653,15 +791,18 @@ export class CommunicationManager {
 						// Last round sent; wait for replies before finishing
 						if (sentCount >= sockets.length && currentScan === maxScans) {
 							this.scanLater(() => {
-								this.log('debug', '========================================')
-								this.log('debug', `[Scan] Discovery complete - Found ${this.discoveredDevices.size} device(s)`)
+								this.log('info', '========================================')
+								this.log(
+									'info',
+									`[Scan] Discovery complete - ${this.discoveredDevices.size} device(s) in the raw discovery list`,
+								)
 								for (const [key, dev] of this.discoveredDevices) {
 									this.log(
-										'debug',
-										`[Scan]   [${key}] model="${dev.model}" type=${getProductTypeName(dev.productType)} name="${dev.name}" at ${dev.host}:${dev.port}`,
+										'info',
+										`[Scan]   [${key}] model="${dev.model}" productType=${dev.productType} (${getProductTypeName(dev.productType)}) name="${dev.name}" mac=${dev.mac} at ${dev.host}:${dev.port}`,
 									)
 								}
-								this.log('debug', '========================================')
+								this.log('info', '========================================')
 
 								for (const s of sockets) {
 									try {
@@ -724,10 +865,16 @@ export class CommunicationManager {
 
 			const useHeartbeat = device !== undefined && isValidMac(device.mac)
 			const probeCommand = this.options.probeCommand
-			// Priority: MAC present -> 0xEEEE heartbeat; family probe command -> that command; else the 0xFFFF discovery packet
+			// Priority: MAC present -> 0xEEEE heartbeat; family probe command -> that command; else the 0xFFFF discovery packet.
+			// Exception: a family without a usable 0xEEEE (0605 / H4K) can put its probe command first.
+			// The flag defaults to false, so 0617 keeps exactly the original behaviour.
+			const probeFirst = this.options.probeOverridesHeartbeat === true
 			let packet: Buffer
 			let probeLabel: string
-			if (useHeartbeat && device) {
+			if (probeFirst && probeCommand !== undefined) {
+				packet = UDPPacker.packCommand(probeCommand, Buffer.alloc(0), 1, 1)
+				probeLabel = `0x${probeCommand.toString(16).padStart(4, '0')}`
+			} else if (useHeartbeat && device) {
 				// Reference sample: heartbeat index=1, session=1 fixed
 				packet = UDPPacker.packHeartbeat(device.udpType ?? 0xff, device.mac, 1, 1)
 				probeLabel = '0xEEEE'
@@ -739,10 +886,13 @@ export class CommunicationManager {
 				probeLabel = '0xFFFF'
 			}
 
-			this.log(
-				'debug',
-				`[Heartbeat] Probe -> ${this.options.host}:${this.options.port} (${probeLabel}), misses=${this.heartbeatMissed}`,
-			)
+			// Only log the probe when something is wrong; a healthy 2 s poll would otherwise flood the log
+			if (this.heartbeatMissed > 0) {
+				this.log(
+					'debug',
+					`[Heartbeat] Probe -> ${this.options.host}:${this.options.port} (${probeLabel}), misses=${this.heartbeatMissed}`,
+				)
+			}
 
 			// Record failed probes (raw packets only when local debugging is enabled)
 			if (this.heartbeatMissed > 0) {

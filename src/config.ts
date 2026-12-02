@@ -33,6 +33,12 @@ export interface SavedDevice {
 	udpType?: number
 	/** Raw model code (e.g. VS0617E), used to recompute Dev_Type from the mapping table */
 	rawModel?: string
+	/**
+	 * Timestamp (ms) of the last scan that actually saw this device.
+	 * Optional so configs saved by older versions stay valid; absent/0 means "never seen in a scan".
+	 * Used only to label stale dropdown entries - it never affects connecting or the heartbeat.
+	 */
+	lastSeen?: number
 }
 
 /** One entry of the Device dropdown */
@@ -106,8 +112,8 @@ export function GetConfigFields(
 			width: 12,
 			choices: modelChoices,
 			default: current?.deviceModel ?? '',
-			// Only relevant when the manual switch above is on
-			isVisible: (options) => !!options.manualModel,
+			// L4: only relevant when the manual switch above is on (expression form; isVisible is deprecated)
+			isVisibleExpression: '!!$(options:manualModel)',
 			tooltip:
 				'Used whenever Manual Device Model is on. Select the model that matches the hardware (for example SHARK H4K) so the correct protocol is used.',
 		},

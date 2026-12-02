@@ -10,6 +10,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - **NR1**: plan the move to `@companion-module/base` v2.x (Companion 4.3+ / 5.0+) to gain expression support and the latest module API.
 
+## [1.0.3] - 2026-12-02
+
+Protocol work for SHARK S6 (VS0605E) and SHARK H4K, plus the fixes raised in the v1.0.2 review.
+
+### Added
+
+- **SHARK S6 (VS0605E)**: the S6 now uses its own protocol family (`avm-0605`) instead of the S6 PLUS command set - dedicated PGM / PVW source commands (0x0012 / 0x0013), transitions (effect + wipe style / direction / softness + Dip colour), PIP1 / PIP2 and POP, Chroma, DSK, LOGO, the 0x00F0~0x00FA aggregated reports, and queries for the key snapshot / Stream / PIP state right after connecting.
+- **Per-channel audio for SHARK S6**: MASTER / MIC1 / MIC2 / SDI1~4 / HDMI5~6 / EAR buttons (enable, volume, AFV, line mode, earphone source), All AFV and the public-channel delay; the UI works in -60~+12 dB and the module converts it to the 0~72 protocol value.
+- **Stream 1 / 2 platform switches for SHARK S6** through the dedicated 0x0052 command (the generic STREAM panel key is not used on this model).
+- **POP group** (status, source 1 / 2, shortcut); SHARK S6 exposes POP in place of LUMA.
+- **Device list maintenance**: entries the last scan did not see are marked offline, and a "Clear Offline Device History" action drops them (the current target is always kept).
+- **H4K state**: 0x0110 is parsed into PGM / PVW / wipe / speed / FTB / freeze / T-Bar, and the active key module (0x0130) drives the KEY / ON AIR highlight.
+
+### Changed
+
+- **H4K writes** send the full fixed field layout (Param_Vaild is a bitmask, Data keeps every field), fixing wipe-style changes that were read from the first field.
+- **H4K queries** use the 0x01xx read codes with an empty payload and are parsed with the layout of the command that was sent, so replies are no longer shifted by SET-only fields.
+- **H4K WIPE** style dropdown lists styles 0~27 and sends the id unchanged.
+- **H4K PIP / LUMA / CHROMA** are mutually exclusive: pressing a layer's KEY / ON AIR key closes the other layers and the highlight follows the device read-back.
+- **SHARK S6 DSK FillSource** keeps the SDI1 … HDMI6 / COLORBAR / BLACK order in the UI but sends the device enumeration (SDI1→2 … HDMI6→7, COLORBAR→1, BLACK→0).
+- **SHARK S6 variables**: `tbar_value` is not defined, because the model has no T-Bar.
+
+### Fixed
+
+- **H4K heartbeat**: a scanned device carries a MAC, so the 0xEEEE heartbeat was used even though H4K never answers it - the device dropped offline after ~15 s and every key press was rejected. H4K now probes with 0x0001 (as 0605 does with 0x00FA); `avm-0617` keeps the original MAC → 0xEEEE priority.
+- **Scan socket**: the discovery bind callback now guards `address()` / `setBroadcast()`, so a socket closed by a timeout or an abort can no longer throw synchronously and crash the module.
+- **M1**: "Scan Network for Devices" now persists `config.devices` and refreshes the profile / MAC of the current target (the selected Device first, then the typed Target IP) instead of only logging the result.
+- **L1**: the Last Action (Flash) example key now uses the real format (`set_source|source=pgm5`).
+- **L2**: parsed `[Report]` traffic is logged at `debug`, and the per-packet / bind / broadcast scan lines were lowered as well; the tally, discovered devices and warnings are now the only scan output at `info`.
+- **L4**: the Device Model field uses `isVisibleExpression` instead of the deprecated `isVisible` function, which API 2.0 ignores.
+- **H1**: all source comments are English again, and the reference to a documentation file that is not shipped with the module was removed.
+
+### Notes
+
+- `avm-0617` (SHARK S6 PLUS / S5 / H5) keeps its protocol tables, key map, presets and behaviour unchanged; every new code path is gated by the active protocol family.
+
+### Review follow-up (v1.0.2 review)
+
+| ID     | Issue                                                                       | Key change                                                     |
+| ------ | --------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| Probe  | H4K sent the 0xEEEE heartbeat once a MAC was known, so it dropped offline   | `probeOverridesHeartbeat` on `avm-h4k` (probe 0x0001)          |
+| Socket | discovery `bind` callback could throw on a socket closed by timeout / abort | guarded `address()` / `setBroadcast()`                         |
+| DSK    | SHARK S6 DSK FillSource sent the wrong source ids                           | UI order kept, device enumeration sent (COLORBAR→1, BLACK→0)   |
+| H1     | Chinese comments and a reference to a doc that is not shipped               | English-only comments, dead reference removed                  |
+| L1     | wrong example key in the Last Action (Flash) feedback                       | `set_source\|source=pgm5`                                      |
+| L2     | parsed `[Report]` traffic logged at `info`                                  | lowered to `debug` (scan per-packet lines too)                 |
+| L4     | deprecated `isVisible` function on the Device Model field                   | `isVisibleExpression: '!!$(options:manualModel)'`              |
+| M1     | manual "Scan Network for Devices" only logged its result                    | persists `config.devices` + refreshes the target profile / MAC |
+
 ## [1.0.2] - 2026-11-09
 
 Fixes for the issues raised in the v1.0.1 review.

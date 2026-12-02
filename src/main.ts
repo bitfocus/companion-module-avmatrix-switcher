@@ -21,11 +21,16 @@ import {
 	type ParsedPacket,
 } from './communication.js'
 import { parseDeviceResponse, handleDeviceResponse, buildCommand, type TBarSendMode } from './commandHandler.js'
-import { buildSetData, type ProtocolCommand } from './features.js'
+import { buildSetData, buildSetDataMulti, type ProtocolCommand } from './features.js'
 import { buildProtocolCommands, getActiveProfile, getProfileById, matchDeviceProfile } from './devices/index.js'
 import { getProtocolFamily } from './devices/protocols.js'
-import type { DeviceProfile, ProtocolFamily } from './devices/types.js'
+import type { DeviceProfile, ProtocolFamily, SyncReportSpec } from './devices/types.js'
 import { LOG_RAW_PACKETS } from './debug.js'
+
+interface ActionFlashContext {
+	key: string
+	controlId?: string
+}
 
 export interface DeviceState {
 	pgmSource: number
@@ -36,6 +41,7 @@ export interface DeviceState {
 	speedMode: number
 	freezeActive: boolean
 	lastAction: string
+	lastActionControlId: string
 	blinkOn: boolean
 	muteActive: boolean
 	ftbActive: boolean
@@ -56,6 +62,10 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 	private discoveredDevices: DeviceInfo[] = []
 	// Scan mutex, so overlapping scans are not started
 	private scanInProgress = false
+	// Start time of the most recent scan (0 = no scan has run yet). An entry whose lastSeen is
+	// older than this was not seen by that scan, so the dropdown can label it as offline.
+	// Display only: it never changes which devices are kept, connected to, or heartbeated.
+	private lastScanStartedAt = 0
 	// L1: the scanner of the scan in progress, so destroy() can abort it
 	private scanner: CommunicationManager | undefined
 	// Whether the instance is alive, so scan results completing after destroy() are discarded
@@ -76,6 +86,8 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 		freezeActive: false,
 		// Key of the last successfully executed action (drives the action-flash feedback)
 		lastAction: '',
+		// Button that produced lastAction; used to isolate legacy bare action-id feedbacks
+		lastActionControlId: '',
 		// FTB/MUTE blink phase
 		blinkOn: true,
 		// AUTO/FTB/MUTE active state (flipped locally after a key press, used by feedbacks)
@@ -105,8 +117,10 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 	private lastReplyAt: Map<string, number> = new Map()
 	// Wipe style write check (H4K only): records the WipeN just sent, the target value and the three Wipe values before
 	private pendingWipeCheck?: { n: number; value: number; before: number[]; at: number }
-	// L7: per-action flash key, isolated per async context so concurrent actions cannot affect each other
-	private flashKeyContext = new AsyncLocalStorage<string>()
+	// L7: per-action flash context, isolated per async context so concurrent actions cannot affect each other
+	private flashKeyContext = new AsyncLocalStorage<ActionFlashContext>()
+	// Serialise Stream toggles so rapid clicks cannot calculate the master state from stale platform values
+	private streamToggleQueue: Promise<void> = Promise.resolve()
 
 	constructor(internal: unknown) {
 		super(internal)
@@ -193,8 +207,8 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 	 * the same time never overwrite each other's key (the previous shared field could flash the
 	 * wrong button or clear another action's key).
 	 */
-	public runWithFlashKey<R>(key: string, fn: () => R): R {
-		return this.flashKeyContext.run(key, fn)
+	public runWithFlashKey<R>(key: string, controlId: string | undefined, fn: () => R): R {
+		return this.flashKeyContext.run({ key, controlId }, fn)
 	}
 
 	/**
@@ -260,7 +274,7 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 				productType: d.productType ?? 0,
 				udpType: modelIndex !== 0xff ? modelIndex : (d.udpType ?? d.productType ?? 0xff),
 				protocolVer: 0,
-				lastSeen: 0,
+				lastSeen: d.lastSeen ?? 0,
 			}
 		})
 	}
@@ -300,6 +314,7 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 				productType: d.productType,
 				udpType: d.udpType,
 				rawModel: d.model,
+				lastSeen: d.lastSeen,
 			}))
 
 			// H3: only auto-select a device on first setup (both Device and Target IP empty);
@@ -512,11 +527,70 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 	private buildDeviceChoices(): DeviceChoice[] {
 		return this.discoveredDevices
 			.filter((device) => matchDeviceProfile(device.model, device.productType))
-			.map((device) => ({
-				host: device.host,
+			.map((device) => {
 				// L4: include the IP so two units of the same model can be told apart
-				label: `${resolveDeviceModel(device.model, device.productType)} (${device.host})`,
-			}))
+				const base = `${resolveDeviceModel(device.model, device.productType)} (${device.host})`
+				// A: entries the last scan did not see get an offline suffix. Devices that WERE seen
+				// keep the exact original label, so normal operation is unchanged for every product.
+				const label = this.wasSeenInLastScan(device) ? base : `${base}${this.offlineSuffix(device)}`
+				return { host: device.host, label }
+			})
+	}
+
+	/**
+	 * Whether the most recent scan actually saw this device.
+	 * Before any scan has run (lastScanStartedAt === 0) nothing is labelled, so a freshly
+	 * restored list looks exactly as it did before.
+	 */
+	private wasSeenInLastScan(device: DeviceInfo): boolean {
+		if (this.lastScanStartedAt === 0) return true
+		return device.lastSeen >= this.lastScanStartedAt
+	}
+
+	/** Offline suffix for a stale dropdown entry: "[offline]" or "[offline, last seen 5m ago]" */
+	private offlineSuffix(device: DeviceInfo): string {
+		if (!device.lastSeen) return ' [offline]'
+		const secs = Math.max(0, Math.round((Date.now() - device.lastSeen) / 1000))
+		const ago = secs < 60 ? `${secs}s` : secs < 3600 ? `${Math.round(secs / 60)}m` : `${Math.round(secs / 3600)}h`
+		return ` [offline, last seen ${ago} ago]`
+	}
+
+	/**
+	 * D: drop device entries the last scan did not see, so disconnected hardware stops
+	 * cluttering the dropdown. The active target (config.host / config.device) is always kept
+	 * so its MAC survives and the heartbeat can recover when the device comes back.
+	 * M4 is untouched: a scan that finds nothing still never clears the list on its own.
+	 * Returns the number of entries removed.
+	 */
+	public clearOfflineDeviceHistory(): number {
+		if (this.lastScanStartedAt === 0) {
+			this.log('warn', '[Devices] No scan has run yet - run a scan first so online devices are known')
+			return 0
+		}
+		const keep = (d: DeviceInfo): boolean =>
+			this.wasSeenInLastScan(d) || d.host === this.config.host || d.host === this.config.device
+		const removed = this.discoveredDevices.filter((d) => !keep(d))
+		if (removed.length === 0) {
+			this.log('info', '[Devices] No offline history to clear')
+			return 0
+		}
+		this.discoveredDevices = this.discoveredDevices.filter(keep)
+		const saved: SavedDevice[] = this.discoveredDevices.map((d) => ({
+			host: d.host,
+			name: resolveDeviceModel(d.model),
+			mac: d.mac,
+			productType: d.productType,
+			udpType: d.udpType,
+			rawModel: d.model,
+			lastSeen: d.lastSeen,
+		}))
+		this.config = { ...this.config, devices: saved }
+		this.saveConfig(this.config)
+		this.log(
+			'info',
+			`[Devices] Cleared ${removed.length} offline entrie(s): ${removed.map((d) => d.host).join(', ')}; ${this.discoveredDevices.length} kept`,
+		)
+		return removed.length
 	}
 
 	/** Discover devices on the network */
@@ -532,6 +606,12 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 		this.scanner = scanner
 
 		try {
+			this.log(
+				'info',
+				`[Scan] Starting UDP broadcast discovery (port ${DEVICE_PORT}, target 255.255.255.255). Configured Target IP = ${this.config?.host || '(none)'}`,
+			)
+			// Mark the scan window: any reply timestamped from here on counts as "seen by this scan"
+			this.lastScanStartedAt = Date.now()
 			await scanner.scanNetwork()
 			const allDevices = scanner.getDiscoveredDevices()
 			// Keep only models with a profile, so unknown devices (e.g. SE2017) never reach the dropdown
@@ -541,23 +621,53 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 				this.discoveredDevices = devices
 			}
 
+			// Print EVERY device that answered, before filtering, so nothing is hidden
+			this.log(
+				'info',
+				`[Scan] Discovery finished: ${allDevices.length} device(s) answered, ${devices.length} supported, ${allDevices.length - devices.length} ignored`,
+			)
+			for (const d of allDevices) {
+				const profile = matchDeviceProfile(d.model, d.productType)
+				this.log(
+					'info',
+					`[Scan]   ${d.host}:${d.port} model="${d.model}" productType=${d.productType} name="${d.name}" mac=${d.mac} sn="${d.sn}" -> ${profile ? profile.displayName : 'NO MATCHING PROFILE (ignored)'}`,
+				)
+			}
+
 			const ignored = allDevices.filter((d) => !matchDeviceProfile(d.model, d.productType))
 			if (ignored.length > 0) {
 				this.log(
 					'warn',
 					`[Scan] Ignored ${ignored.length} unsupported device(s): ${ignored.map((d) => `${d.model}@${d.host}`).join(', ')} (set Device Model manually and type the Target IP)`,
 				)
+				// Explain exactly why each one failed to match, so the model prefix / product type can be fixed
+				for (const d of ignored) {
+					this.log(
+						'warn',
+						`[Scan]   Unmatched: model="${d.model}" (length ${d.model.length}) productType=${d.productType} at ${d.host}. Neither the model prefix nor the product type matches any device profile.`,
+					)
+				}
 			}
 
 			if (devices.length === 0) {
-				this.log('warn', '[Scan] No supported device found')
+				if (allDevices.length > 0) {
+					this.log(
+						'warn',
+						'[Scan] Devices DID answer but none matched a profile - see the model/productType values above. Select the Device Model manually and type the Target IP.',
+					)
+				} else {
+					this.log(
+						'warn',
+						`[Scan] No supported device found and nothing answered the broadcast. If ${this.config?.host || 'the device IP'} works when typed manually, the device is reachable by unicast but not by broadcast - check subnet/VLAN, firewall and AP isolation.`,
+					)
+				}
 				return []
 			}
 
-			this.log('debug', `[Scan] Found ${devices.length} supported device(s):`)
+			this.log('info', `[Scan] Found ${devices.length} supported device(s):`)
 			for (const device of devices) {
 				this.log(
-					'debug',
+					'info',
 					`[Scan]   ${device.host} -> model="${device.model}" (${resolveDeviceModel(device.model, device.productType)})`,
 				)
 			}
@@ -597,8 +707,12 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 		this.comm = new CommunicationManager({
 			host: this.config.host,
 			port: DEVICE_PORT,
-			// H4K has no 0xEEEE heartbeat; its own 0x0001 command is used as the liveness probe. Other families keep the previous logic
+			// H4K has no 0xEEEE heartbeat; its own 0x0001 command is used as the liveness probe
 			probeCommand: this.protocolFamily.probeCommand,
+			// 0605 / H4K have no usable 0xEEEE, so their probe must win over the MAC heartbeat (undefined on 0617)
+			probeOverridesHeartbeat: this.protocolFamily.probeOverridesHeartbeat,
+			// 0605 has no active report for every change; poll the key snapshot faster so PGM/PVW follow the device
+			...(this.protocolFamily.syncReports ? { heartbeatInterval: 2000 } : {}),
 			// L6: H4K reports are fully handled by onReport; skip the duplicate data path
 			skipReportDataCallback: this.protocolFamily.parseQueryReplies === true,
 			onLog: (level, message) => {
@@ -692,17 +806,62 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 			`[Set] ${label} -> ${value} (cmd=0x${cmd.set.toString(16).padStart(4, '0')}, field=${fieldIndex}${validInfo})`,
 		)
 		const ok = await this.comm.sendCommand(cmd.set, data)
-		const flashKey = this.flashKeyContext.getStore()
-		if (ok && flashKey) this.flash(flashKey)
+		const flashContext = this.flashKeyContext.getStore()
+		if (ok && flashContext) this.flash(flashContext.key, flashContext.controlId)
+		return ok
+	}
+
+	/**
+	 * Send several fields of one command in a SINGLE packet (0605 only).
+	 * Required for paired fields such as 0x0020 Key_type + Key_status, which are meaningless
+	 * apart. Families using the index layout return false (buildSetDataMulti rejects them),
+	 * so 0617 keeps using sendProtocolField / sendProtocolSet exactly as before.
+	 */
+	public async sendProtocolFields(
+		commandKey: string,
+		values: Record<string, number>,
+		label: string,
+		flashAction = true,
+	): Promise<boolean> {
+		if (!this.comm) {
+			this.log('error', `[Set] Cannot set ${label}: communication not initialized`)
+			return false
+		}
+		const cmd = this.protocolCommands[commandKey]
+		if (!cmd) {
+			this.log('debug', `[Set] ${label}: command "${commandKey}" not supported by current device`)
+			return false
+		}
+		const data = buildSetDataMulti(cmd, values, this.protocolFamily.paramValidMode)
+		if (data.length === 0) {
+			this.log('debug', `[Set] ${label}: no supported field among ${Object.keys(values).join(', ')}`)
+			return false
+		}
+		const detail = Object.entries(values)
+			.map(([k, v]) => `${k}=${v}`)
+			.join(' ')
+		const validInfo = LOG_RAW_PACKETS ? `, valid=0x${data.readUInt32BE(0).toString(16)}` : ''
+		this.log('debug', `[Set] ${label} -> ${detail} (cmd=0x${cmd.set.toString(16).padStart(4, '0')}${validInfo})`)
+		// Temporary diagnostic: dump raw hex for POP commands so the user can verify the wire format
+		if (commandKey === 'pop') {
+			this.log(
+				'info',
+				`[Set] ${label} cmd=0x${cmd.set.toString(16).padStart(4, '0')} data=${data.toString('hex')} (${detail})`,
+			)
+		}
+		const ok = await this.comm.sendCommand(cmd.set, data)
+		const flashContext = this.flashKeyContext.getStore()
+		if (ok && flashAction && flashContext) this.flash(flashContext.key, flashContext.controlId)
 		return ok
 	}
 
 	private handleDeviceData(data: Buffer, host: string, port: number, cmd?: number, session?: number): void {
 		this.log('debug', `Device data from ${host}:${port}, length: ${data.length} bytes`)
 		// onData already receives the payload (Data section, from offset 25).
-		// H4K (parseQueryReplies): parse the payload directly, so Pack_Type=1 query replies can sync state;
-		// 0617/0605: keep the historic behaviour (parse the whole frame again) and do not touch the old state path.
-		const payload: Buffer | undefined = this.protocolFamily.parseQueryReplies ? data : UDPParser.parse(data)?.data
+		// H4K (parseQueryReplies) and 0605 (syncReports) parse the payload directly, so their query
+		// replies can sync state; 0617 keeps the historic behaviour (parse the whole frame again).
+		const payload: Buffer | undefined =
+			this.protocolFamily.parseQueryReplies || this.protocolFamily.syncReports ? data : UDPParser.parse(data)?.data
 		const response = parseDeviceResponse(data.toString('ascii'), cmd, session, data, {
 			legacyPowerCommands: this.protocolFamily.legacyPowerCommands,
 		})
@@ -762,6 +921,23 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 			this.deviceState.mvState = data[2]
 			this.applySwitchFeedback(cmd)
 			return
+		}
+
+		// 0605 only: some firmware reports a source change with the source command code
+		// (0x0012 / 0x0013) and a 1-byte payload instead of the 0x00FA key snapshot.
+		if (this.protocolFamily.syncReports && data.length === 1) {
+			const pgmCmd = this.protocolCommands['pgm']?.set
+			const pvwCmd = this.protocolCommands['pvw']?.set
+			if (cmd === pgmCmd) {
+				this.deviceState.pgmSource = this.toSourceValue(data[0])
+				this.applySwitchFeedback(cmd)
+				return
+			}
+			if (cmd === pvwCmd) {
+				this.deviceState.pvwSource = this.toSourceValue(data[0])
+				this.applySwitchFeedback(cmd)
+				return
+			}
 		}
 
 		const spec = this.protocolFamily.stateReport
@@ -907,6 +1083,13 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 	 * The 0x0110 report is 1-based on both 0617 and H4K: 1~N = IN1~INn, N+1 = PAT1, N+2 = PAT2, 0 = BLACK.
 	 */
 	private toSourceValue(v: number): number {
+		// 0605 only: 0x00FA reports KEY_PGM/KEY_PVW as 1~N (no pattern), which is NOT the
+		// 0x0110 convention (N+1=PAT1, N+2=PAT2) used by 0617 / H4K.
+		if (this.protocolFamily.syncReports) {
+			// 0605 has no pattern: 1~N = IN1~N, anything else is black
+			if (v >= 1 && v <= this.protocolFamily.inputCount) return v
+			return 0
+		}
 		const n = this.protocolFamily.inputCount
 		const idx = v - 1
 		if (idx >= 0 && idx < n) return idx + 1
@@ -924,6 +1107,15 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 	private handleGetReport(cmd: number, data: Buffer): void {
 		const commands = this.protocolCommands
 		const hex = (v: number): string => `0x${v.toString(16).padStart(4, '0')}`
+
+		// 0605 only: an aggregated sync report (0x00F0~0x00FA) carries several modules in one
+		// payload, so it is split per segment and each module goes through the normal get path.
+		// 0617 / H4K declare no syncReports and keep the one-to-one handling below unchanged.
+		const sync = this.protocolFamily.syncReports?.[cmd]
+		if (sync) {
+			this.applySyncReport(cmd, sync, data)
+			return
+		}
 
 		// 1) Active report: CMD is the sync command code
 		let key = Object.keys(commands).find((k) => commands[k].get === cmd)
@@ -968,6 +1160,86 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 		this.lastReplyAt.set(key, Date.now())
 	}
 
+	/**
+	 * 0605 only: split an aggregated sync report into its modules and feed each one to the
+	 * normal get-report path, so reportState / feedbacks / variables stay consistent with
+	 * the other families. Segments with an empty key are skipped (UMD strings, version block).
+	 */
+	private applySyncReport(cmd: number, spec: SyncReportSpec, data: Buffer): void {
+		const hex = `0x${cmd.toString(16).padStart(4, '0')}`
+		if (data.length < spec.size) {
+			this.log('debug', `[Sync ${hex}] payload too short: ${data.length}B (need ${spec.size}B)`)
+			return
+		}
+		let off = 0
+		const done: string[] = []
+		for (const seg of spec.segments) {
+			const len = seg.fields.reduce((n, f) => n + f.size, 0)
+			if (seg.key) {
+				// Slice exactly the module bytes: applyGetReport then sees length === need, so its
+				// Param_Vaild prefix detection stays at offset 0.
+				this.applyGetReport(seg.key, data.subarray(off, off + len))
+				this.syncDerivedFromReport(seg.key)
+				this.lastReplyAt.set(seg.key, Date.now())
+				done.push(seg.key)
+			}
+			off += len
+		}
+		this.log('debug', `[Sync ${hex}] ${data.length}B split into: ${done.join(', ') || 'none'}`)
+		// 0x00FA carries the switcher key snapshot (PGM/PVW/FTB/Still/Record)
+		if (cmd === 0x00fa) this.sync0605KeyState()
+	}
+
+	/** 0605 only: sync PGM/PVW/FTB/Still from the 0x00FA key snapshot (there is no 0x0110 report) */
+	private sync0605KeyState(): void {
+		const vals = this.reportState['keyState'] ?? []
+		if (vals.length < 4) return
+		const [pgm, pvw, ftb, still] = vals
+		this.lastReplyAt.set('state', Date.now())
+
+		const pgmSource = this.toSourceValue(pgm)
+		const pvwSource = this.toSourceValue(pvw)
+		const sourceChanged = pgmSource !== this.deviceState.pgmSource || pvwSource !== this.deviceState.pvwSource
+		if (sourceChanged) {
+			this.deviceState.pgmSource = pgmSource
+			this.deviceState.pvwSource = pvwSource
+			this.applySwitchFeedback(0x00fa)
+		}
+
+		let blinkChanged = false
+		if (this.deviceState.ftbActive !== (ftb === 1)) {
+			this.deviceState.ftbActive = ftb === 1
+			blinkChanged = true
+		}
+		if (this.deviceState.freezeActive !== (still === 1)) {
+			this.deviceState.freezeActive = still === 1
+			blinkChanged = true
+		}
+		if (blinkChanged) {
+			this.updateBlink()
+			this.checkFeedbacks('ftb_active', 'freeze_active')
+		}
+
+		// Keep the variables in sync on every poll (cheap, no log)
+		this.setVariableValues({
+			pgm_source: this.sourceLabel(this.deviceState.pgmSource),
+			pvw_source: this.sourceLabel(this.deviceState.pvwSource),
+			pgm_value: pgm,
+			pvw_value: pvw,
+			ftb_state: ftb === 1 ? 'ON' : 'OFF',
+			freeze_state: still === 1 ? 'ON' : 'OFF',
+		})
+
+		// The device may not actively report 0x00F1 on panel changes; piggyback on the
+		// 2 s heartbeat to refresh PIP status so feedbacks follow the device.
+		this.schedule(() => void this.queryPipOnce(1), 100)
+		this.schedule(() => void this.queryPipOnce(2), 250)
+		this.schedule(() => void this.queryChromaOnce(), 400)
+		this.schedule(() => void this.queryDskOnce(), 550)
+		this.schedule(() => void this.queryAudioOnce(), 700)
+		this.schedule(() => void this.queryStreamOnce(), 850)
+	}
+
 	/** Split a reply into fields by size and store it in reportState (GET layout may differ from SET) */
 	private applyGetReport(key: string, data: Buffer): void {
 		const cmd = this.protocolCommands[key]
@@ -1005,7 +1277,6 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 			values.push(v)
 			off += f.size
 		}
-		this.reportState[key] = values
 		// H4K logs "field=value" so every parsed field is visible; old families keep the previous format
 		const detail = fields
 			.slice(0, values.length)
@@ -1014,7 +1285,13 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 		const msg = this.protocolFamily.parseQueryReplies
 			? `[Report] ${key} (0x${cmd.get.toString(16).padStart(4, '0')}, ${layout}) ${detail}`
 			: `[Report] ${key} = [${values.join(', ')}]`
-		this.log('info', `${msg} (${data.length}B, offset ${base})`)
+		// Only log when something changed: a polling reply that repeats the same snapshot
+		// (e.g. the 0605 0x00FA heartbeat) stays silent, so an idle device does not flood the log.
+		const previous = this.reportState[key]
+		const changed = !previous || previous.length !== values.length || previous.some((v, i) => v !== values[i])
+		this.reportState[key] = values
+		// L2: parsed report detail stays at debug level; feedbacks / variables carry the state change
+		if (changed) this.log('debug', `${msg} (${data.length}B, offset ${base})`)
 	}
 
 	/** Refresh the matching feedback/state from a reported get command */
@@ -1037,7 +1314,13 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 			case 'codec':
 				this.checkFeedbacks('stream_active')
 				break
+			case 'stream':
+				if (this.protocolFamily.syncReports) this.checkFeedbacks('stream_active')
+				break
 			case 'audio': {
+				// 0605 only: 0x00F9 is a full snapshot whose first field is MasterVolume, not a Mute
+				// flag, and it carries no mute field at all. Mute stays under local optimistic control.
+				if (this.protocolFamily.syncReports) break
 				const mute = vals[0] === 1
 				if (mute !== this.deviceState.muteActive) {
 					this.deviceState.muteActive = mute
@@ -1055,6 +1338,9 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 				break
 			case 'pip3':
 				this.checkFeedbacks('pip3_status_active')
+				break
+			case 'pop':
+				this.checkFeedbacks('pop_status_active')
 				break
 			case 'luma':
 				this.checkFeedbacks('luma_status_active')
@@ -1123,13 +1409,68 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 		}
 		this.scanInProgress = true
 		try {
-			return await this.scanDevices()
+			const devices = await this.scanDevices()
+			// M1: a manual scan must update the config panel and the live connection, not only the log
+			this.applyManualScanResult(devices)
+			return devices
 		} finally {
 			this.scanInProgress = false
 		}
 	}
 
-	public async sendToDevice(commandId: string, params?: Record<string, unknown>): Promise<boolean> {
+	/**
+	 * M1: apply the result of a manual "Scan Network for Devices" run.
+	 * - persist the device list, so the Device dropdown keeps the result after a restart
+	 * - refresh the profile / MAC of the current target (selected Device, else the typed Target IP),
+	 *   so a device that only became identifiable now switches to the right protocol family and the
+	 *   heartbeat uses its MAC instead of the broadcast probe
+	 */
+	private applyManualScanResult(devices: DeviceInfo[]): void {
+		if (!this.instanceAlive) return
+
+		// M4: an empty scan keeps the persisted list (a device may just be rebooting)
+		if (devices.length > 0) {
+			const saved: SavedDevice[] = devices.map((d) => ({
+				host: d.host,
+				name: resolveDeviceModel(d.model),
+				mac: d.mac,
+				productType: d.productType,
+				udpType: d.udpType,
+				rawModel: d.model,
+				lastSeen: d.lastSeen,
+			}))
+			const nextConfig: ModuleConfig = { ...this.config, devices: saved }
+			if (JSON.stringify(nextConfig.devices) !== JSON.stringify(this.config.devices)) {
+				this.config = nextConfig
+				this.saveConfig(this.config)
+				this.log(
+					'info',
+					`[Scan] Device list saved (${saved.length} device(s)); the Device dropdown uses it the next time the config is loaded`,
+				)
+			}
+		}
+
+		// Refresh the current target: the selected Device first, then the manually typed Target IP
+		const current =
+			this.discoveredDevices.find((d) => d.host === this.config.device) ??
+			this.discoveredDevices.find((d) => d.host === this.config.host)
+		if (!current) return
+
+		// A manual Device Model still wins over the scanned model
+		const manualProfileId = this.config.manualModel ? this.config.deviceModel : undefined
+		this.applyDeviceProfile(current.model, current.productType, manualProfileId)
+		if (this.comm) {
+			this.comm.setTargetDevice(current)
+			if (this.comm.getStatus()) this.comm.startHeartbeat()
+			this.log('info', `[Scan] Current target ${current.host} refreshed: model="${current.model}" mac=${current.mac}`)
+		}
+	}
+
+	public async sendToDevice(
+		commandId: string,
+		params?: Record<string, unknown>,
+		options?: { label?: string; skipOptimistic?: boolean; skipFlash?: boolean },
+	): Promise<boolean> {
 		if (!this.comm) {
 			this.log('error', 'Communication not initialized')
 			return false
@@ -1146,9 +1487,9 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 		}
 		const { cmd, data } = built
 
-		// For KEY_PRESS commands, map keyVal to the button name
-		let actionLabel = commandId
-		if (commandId === 'KEY_PRESS' && params?.keyVal !== undefined) {
+		// For KEY_PRESS commands, map keyVal to the button name unless the caller supplied a label
+		let actionLabel = options?.label ?? commandId
+		if (!options?.label && commandId === 'KEY_PRESS' && params?.keyVal !== undefined) {
 			const keyVal = params.keyVal as number
 			actionLabel = this.getButtonNameByKeyVal(keyVal)
 		}
@@ -1161,15 +1502,15 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 			this.log('info', `[Action] ${actionLabel} sent successfully`)
 			// Optimistic update + action flash (the key is set by the action wrapper)
 			const keyVal = params?.keyVal as number | undefined
-			if (commandId === 'KEY_PRESS' && typeof keyVal === 'number') {
+			if (!options?.skipOptimistic && commandId === 'KEY_PRESS' && typeof keyVal === 'number') {
 				this.optimisticKey(keyVal)
 				// H4K: after pressing a PIP/LUMA/CHROMA/DSK (or ON AIR) key, refresh the active key module (0x0130)
 				if (this.protocolCommands['keyType'] && this.isKeyModuleKey(keyVal)) {
 					this.schedule(() => void this.queryKeyTypeOnce(), 300)
 				}
 			}
-			const flashKey = this.flashKeyContext.getStore()
-			if (flashKey) this.flash(flashKey)
+			const flashContext = this.flashKeyContext.getStore()
+			if (!options?.skipFlash && flashContext) this.flash(flashContext.key, flashContext.controlId)
 		} else {
 			this.log('error', `[Action] Failed to send: ${actionLabel}`)
 		}
@@ -1236,13 +1577,15 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 	}
 
 	/** Record the "last executed action key" and clear it after ~400 ms (drives the action-flash feedback) */
-	private flash(key: string): void {
+	private flash(key: string, controlId = ''): void {
 		this.deviceState.lastAction = key
+		this.deviceState.lastActionControlId = controlId
 		this.setVariableValues({ last_action: key })
 		this.checkFeedbacks('last_action')
 		if (this.flashTimer) clearTimeout(this.flashTimer)
 		this.flashTimer = setTimeout(() => {
 			this.deviceState.lastAction = ''
+			this.deviceState.lastActionControlId = ''
 			this.setVariableValues({ last_action: '' })
 			this.checkFeedbacks('last_action')
 		}, 400)
@@ -1254,13 +1597,15 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 		if (need && !this.blinkTimer) {
 			this.blinkTimer = setInterval(() => {
 				this.deviceState.blinkOn = !this.deviceState.blinkOn
-				this.checkFeedbacks('ftb_active', 'mute_active', 'freeze_active')
+				if (this.protocolFamily.syncReports) this.checkFeedbacks('ftb_active', 'freeze_active')
+				else this.checkFeedbacks('ftb_active', 'mute_active', 'freeze_active')
 			}, 500)
 		} else if (!need && this.blinkTimer) {
 			clearInterval(this.blinkTimer)
 			this.blinkTimer = undefined
 			this.deviceState.blinkOn = true
-			this.checkFeedbacks('ftb_active', 'mute_active', 'freeze_active')
+			if (this.protocolFamily.syncReports) this.checkFeedbacks('ftb_active', 'freeze_active')
+			else this.checkFeedbacks('ftb_active', 'mute_active', 'freeze_active')
 		}
 	}
 
@@ -1375,6 +1720,133 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 		if (!this.comm) return
 		const cmd = this.protocolCommands['transition']
 		if (!cmd) return
+		await this.comm.sendCommand(cmd.get, Buffer.alloc(0))
+	}
+
+	/** Query a PIP layer's status once (0x00F1 on 0605) so its feedback follows the device. */
+	public async queryPipOnce(n: number): Promise<void> {
+		if (!this.comm) return
+		const cmd = this.protocolCommands[`pip${n}`]
+		if (!cmd) return
+		await this.comm.sendCommand(cmd.get, Buffer.alloc(0))
+	}
+
+	/** Query Chroma status once (0x00F2 on 0605) so its feedback follows the device. */
+	public async queryChromaOnce(): Promise<void> {
+		if (!this.comm) return
+		const cmd = this.protocolCommands['chroma']
+		if (!cmd) return
+		await this.comm.sendCommand(cmd.get, Buffer.alloc(0))
+	}
+
+	/** Query DSK status once (0x00F3 on 0605) so its feedback follows the device. */
+	public async queryDskOnce(): Promise<void> {
+		if (!this.comm) return
+		const cmd = this.protocolCommands['dsk']
+		if (!cmd) return
+		await this.comm.sendCommand(cmd.get, Buffer.alloc(0))
+	}
+
+	/** Query audio state once (0x00F9 on 0605) so per-channel sends can preserve current values. */
+	public async queryAudioOnce(): Promise<void> {
+		if (!this.comm) return
+		const cmd = this.protocolCommands['audio']
+		if (!cmd) return
+		await this.comm.sendCommand(cmd.get, Buffer.alloc(0))
+	}
+
+	/** 0605 only: current Stream 1/2 enable state from 0x00F7; undefined until the first reply. */
+	public getStreamState(stream: number): boolean | undefined {
+		if (!this.protocolFamily.syncReports || !Number.isInteger(stream) || stream < 1 || stream > 2) return undefined
+		const value = this.getStreamReportValue(`Platform${stream}En`)
+		return value === undefined ? undefined : value === 1
+	}
+
+	/** 0605 only: read one cached 0x00F7 Stream field. */
+	private getStreamReportValue(fieldName: string): number | undefined {
+		if (!this.protocolFamily.syncReports) return undefined
+		const fieldIndex = this.getReportFieldIndex('stream', fieldName)
+		if (fieldIndex < 0) return undefined
+		return this.reportState['stream']?.[fieldIndex]
+	}
+
+	/** 0605 only: preserve the reported StreamMode while changing a platform. */
+	private streamSetValues(streamSel: number, enabled: boolean): Record<string, number> {
+		const values: Record<string, number> = { StreamSel: streamSel, StreamEnable: enabled ? 1 : 0 }
+		const streamMode = this.getStreamReportValue('StreamMode')
+		if (streamMode !== undefined) values.StreamMode = streamMode
+		return values
+	}
+
+	/** 0605 only: update one cached 0x00F7 field after a successful local send. */
+	private setStreamFieldLocal(fieldName: string, value: number): void {
+		if (!this.protocolFamily.syncReports) return
+		const fieldIndex = this.getReportFieldIndex('stream', fieldName)
+		if (fieldIndex < 0) return
+		const values = [...(this.reportState['stream'] ?? [])]
+		while (values.length <= fieldIndex) values.push(0)
+		values[fieldIndex] = value
+		this.reportState['stream'] = values
+		this.checkFeedbacks('stream_active')
+	}
+
+	/** 0605 only: queue Stream 1/2 toggles so the master switch follows the latest platform state. */
+	public async toggleStream(stream: number): Promise<boolean> {
+		if (!this.protocolFamily.syncReports || !Number.isInteger(stream) || stream < 1 || stream > 2) {
+			return Promise.resolve(false)
+		}
+		const result = this.streamToggleQueue.then(async () => this.performStreamToggle(stream))
+		this.streamToggleQueue = result.then(
+			() => undefined,
+			() => undefined,
+		)
+		return result
+	}
+
+	/** 0605 only: toggle one platform, then synchronise the panel STREAM key and verify via 0x00F7. */
+	private async performStreamToggle(stream: number): Promise<boolean> {
+		const current = this.getStreamState(stream)
+		const enabled = !(current ?? false)
+		const platformOk = await this.sendProtocolFields(
+			'stream',
+			this.streamSetValues(stream, enabled),
+			`Stream ${stream} ${enabled ? 'ON' : 'OFF'}`,
+		)
+		if (!platformOk) return false
+
+		const masterState = this.getStreamReportValue('StreamAllEn')
+		this.setStreamFieldLocal(`Platform${stream}En`, enabled ? 1 : 0)
+		const masterEnabled = this.getStreamState(1) === true || this.getStreamState(2) === true
+		let masterOk = true
+		if (masterState === undefined) {
+			// Key_type=8 is a toggle, not an explicit ON/OFF command. Never press it without a known state.
+			this.log('warn', '[Stream] Master state is unknown; refreshing 0x00F7 before the next toggle')
+			masterOk = false
+		} else if ((masterState === 1) !== masterEnabled) {
+			masterOk = await this.sendToDevice(
+				'KEY_PRESS',
+				{ keyVal: 8, keyParam: 1 },
+				{
+					label: `Stream master ${masterEnabled ? 'ON' : 'OFF'}`,
+					skipOptimistic: true,
+					skipFlash: true,
+				},
+			)
+			if (masterOk) {
+				this.setStreamFieldLocal('StreamAllEn', masterEnabled ? 1 : 0)
+			} else {
+				this.log('warn', `[Stream] Failed to set master switch ${masterEnabled ? 'ON' : 'OFF'}`)
+			}
+		}
+		this.schedule(() => void this.queryStreamOnce(), 200)
+		return masterOk
+	}
+
+	/** 0605 only: query Stream state once (0x00F7). */
+	private async queryStreamOnce(): Promise<void> {
+		if (!this.comm || !this.protocolFamily.syncReports) return
+		const cmd = this.protocolCommands['stream']
+		if (!cmd || cmd.get === undefined) return
 		await this.comm.sendCommand(cmd.get, Buffer.alloc(0))
 	}
 

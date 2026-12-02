@@ -15,6 +15,7 @@ const ZW = '\u200b'
 const CAT_PGM = `${ZW}PGM`
 const CAT_PVW = `${ZW}${ZW}PVW`
 const CAT_SWITCH = `${ZW}${ZW}${ZW}Switch or Streams`
+const CAT_STREAMS = `${ZW}${ZW}${ZW}Streams`
 const catPip = (n: number): string => `${ZW.repeat(3 + n)}PIP${n}`
 const CAT_LUMA = `${ZW.repeat(7)}LUMA KEY`
 const CAT_CHROMA = `${ZW.repeat(8)}CHROMA KEY`
@@ -29,7 +30,7 @@ const STYLE_RED = { bgcolor: combineRgb(204, 0, 0), color: combineRgb(255, 255, 
 const STYLE_GREEN = { bgcolor: combineRgb(0, 153, 0), color: combineRgb(255, 255, 255) }
 const STYLE_YELLOW = { bgcolor: combineRgb(255, 200, 0), color: combineRgb(255, 255, 255) }
 const STYLE_GREY = { bgcolor: combineRgb(80, 80, 80), color: combineRgb(255, 255, 255) }
-const STYLE_FLASH = { bgcolor: combineRgb(255, 140, 0), color: combineRgb(0, 0, 0) }
+const STYLE_FLASH = { bgcolor: combineRgb(204, 102, 0), color: combineRgb(255, 255, 255) }
 
 /** Build one button preset */
 function buttonPreset(
@@ -48,15 +49,22 @@ function buttonPreset(
 		style?: Record<string, number>
 	}> = []
 	if (feedback) fbs.push(feedback)
-	if (flashKey)
-		fbs.push({ feedbackId: 'last_action', options: { key: flashKeyFor(flashKey, actionOptions) }, style: STYLE_FLASH })
+	if (flashKey) {
+		// A flashKey containing '|' is already a full key (exact match); bare actionId uses prefix match
+		const key = flashKey.includes('|')
+			? flashKey
+			: flashKey === actionId
+				? flashKey
+				: flashKeyFor(flashKey, actionOptions)
+		fbs.push({ feedbackId: 'last_action', options: { key }, style: STYLE_FLASH })
+	}
 	return {
 		type: 'button',
 		category,
 		name,
 		style: {
 			text,
-			size: '14',
+			size: 10,
 			color: WHITE,
 			bgcolor,
 			show_topbar: false,
@@ -69,7 +77,8 @@ function buttonPreset(
 /**
  * Presets: menu tree (the category is the tree node)
  *   PGM/PVW : sources 1~N + PATTERN1/2 (current source -> red/green)
- *   Switch or Streams : Stream1~3 + CUT/AUTO/FTB/MUTE
+ *   0605: Streams : Stream1/2; TRANSITIONS : CUT/AUTO/FTB + transition controls
+ *   Other products: Switch or Streams : Stream1~3 + CUT/AUTO/FTB/MUTE
  *   PIP1~3 / LUMA / CHROMA / DSK / LOGO : four status keys (KEY/ON AIR/KEY&ON AIR/OFF)
  *   TRANSITIONS : WIPE1~4 / MIX / DIP / NORMAL / INV / FLIP-FLOP
  */
@@ -141,7 +150,10 @@ export function UpdatePresets(self: ModuleInstance): void {
 		)
 	})
 
-	// ===== Switch group (Stream 1/2/3 + CUT/AUTO/FTB/MUTE) =====
+	// ===== Switch / Streams group =====
+	// 0605 splits Stream 1/2 into Streams and CUT/AUTO/FTB into TRANSITIONS.
+	// Every other product keeps the original Switch or Streams group and MUTE button.
+	const is0605 = family.syncReports !== undefined
 	const switchButtons: Array<{
 		id: string
 		label: string
@@ -208,26 +220,37 @@ export function UpdatePresets(self: ModuleInstance): void {
 		},
 	]
 	for (const b of switchButtons) {
+		if (is0605 && (b.id === 'mute' || b.id === 'stream3')) continue
+		const category = is0605 ? (b.actionId === 'switch_stream' ? CAT_STREAMS : CAT_TRANS) : CAT_SWITCH
+		// Use the same option-aware key formula as the action wrapper so Stream 1/2 never share a flash feedback.
+		const flashKey = is0605 ? flashKeyFor(b.actionId, { value: b.value }) : b.actionId
 		presets[`switch_${b.id}`] = buttonPreset(
-			CAT_SWITCH,
+			category,
 			b.label,
 			b.label,
 			b.actionId,
 			{ value: b.value },
 			b.fbId ? { feedbackId: b.fbId, options: b.fbOpts ?? {}, style: b.fbStyle ?? STYLE_RED } : undefined,
 			DARK,
-			b.actionId,
+			flashKey,
 		)
 	}
 
-	// ===== Four status keys (KEY / ON AIR / KEY&ON AIR / OFF) - shared by PIP/LUMA/CHROMA/DSK/LOGO =====
+	// ===== Status keys =====
+	// 0605 PIP layers use PVW / PGM (0x0020 Key_status); other families keep KEY / ON AIR / ...
 	const statusGroup = (category: string, tag: string, actionId: string, prefix: string, fbId: string): void => {
-		const rows: Array<[string, string, number, Record<string, number>]> = [
-			[`${prefix}_key`, 'KEY', 1, STYLE_GREEN],
-			[`${prefix}_onair`, 'ON AIR', 2, STYLE_RED],
-			[`${prefix}_keyonair`, 'KEY&ON AIR', 3, STYLE_GREEN],
-			[`${prefix}_off`, 'OFF', 0, STYLE_GREY],
-		]
+		const rows: Array<[string, string, number, Record<string, number>]> =
+			family.syncReports && tag.startsWith('PIP')
+				? [
+						[`${prefix}_pvw`, 'PVW', 1, STYLE_GREEN],
+						[`${prefix}_pgm`, 'PGM', 2, STYLE_RED],
+					]
+				: [
+						[`${prefix}_key`, 'KEY', 1, STYLE_GREEN],
+						[`${prefix}_onair`, 'ON AIR', 2, STYLE_RED],
+						[`${prefix}_keyonair`, 'KEY&ON AIR', 3, STYLE_GREEN],
+						[`${prefix}_off`, 'OFF', 0, STYLE_GREY],
+					]
 		for (const [id, label, status, style] of rows) {
 			presets[id] = buttonPreset(
 				category,
@@ -240,21 +263,144 @@ export function UpdatePresets(self: ModuleInstance): void {
 		}
 	}
 
-	// PIP1 / PIP2 / PIP3 (four status keys + Adjust)
+	// PIP1 / PIP2 / PIP3 (status keys + Adjust; 0605 uses separate single-function buttons)
 	statusGroup(catPip(1), 'PIP1', 'pip1_status', 'pip1', 'pip1_status_active')
-	presets['pip1_adjust'] = buttonPreset(catPip(1), 'PIP1 Adjust', '[PIP1]\n——\nADJUST', 'pip1_adjust', {
-		source: defaultPipSource,
-		size: 100,
-		posx: 50,
-		posy: 50,
-	})
+	if (family.syncReports) {
+		// PVW&PGM: sends Key_status=3 to enable both buses simultaneously
+		presets['pip1_pvwpgm'] = buttonPreset(
+			catPip(1),
+			'PIP1 PVW&PGM',
+			'[PIP1]\n——\nPVW&PGM',
+			'pip1_status',
+			{ status: 3 },
+			{ feedbackId: 'pip1_status_active', options: { status: 3 }, style: STYLE_RED },
+		)
+		presets['pip1_source'] = buttonPreset(
+			catPip(1),
+			'PIP1 SOURCE',
+			'[PIP1]\n——\nSOURCE',
+			'pip1_source',
+			{ value: defaultPipSource },
+			undefined,
+			undefined,
+			'pip1_source',
+		)
+		presets['pip1_size'] = buttonPreset(
+			catPip(1),
+			'PIP1 SIZE',
+			'[PIP1]\n——\nSIZE',
+			'pip1_size',
+			{ value: 0 },
+			undefined,
+			undefined,
+			'pip1_size',
+		)
+		presets['pip1_posx'] = buttonPreset(
+			catPip(1),
+			'PIP1 POSX',
+			'[PIP1]\n——\nPOSX',
+			'pip1_posx',
+			{ value: 50 },
+			undefined,
+			undefined,
+			'pip1_posx',
+		)
+		presets['pip1_posy'] = buttonPreset(
+			catPip(1),
+			'PIP1 POSY',
+			'[PIP1]\n——\nPOSY',
+			'pip1_posy',
+			{ value: 50 },
+			undefined,
+			undefined,
+			'pip1_posy',
+		)
+		presets['pip1_shortcut'] = buttonPreset(
+			catPip(1),
+			'PIP1 SHORTCUT',
+			'[PIP1]\n——\nSHORTCUT',
+			'pip1_shortcut',
+			{ value: 0 },
+			undefined,
+			undefined,
+			'pip1_shortcut',
+		)
+	} else {
+		presets['pip1_adjust'] = buttonPreset(catPip(1), 'PIP1 Adjust', '[PIP1]\n——\nADJUST', 'pip1_adjust', {
+			source: defaultPipSource,
+			size: 100,
+			posx: 50,
+			posy: 50,
+		})
+	}
 	statusGroup(catPip(2), 'PIP2', 'pip2_status', 'pip2', 'pip2_status_active')
-	presets['pip2_adjust'] = buttonPreset(catPip(2), 'PIP2 Adjust', '[PIP2]\n——\nADJUST', 'pip2_adjust', {
-		source: defaultPipSource,
-		size: 100,
-		posx: 50,
-		posy: 50,
-	})
+	if (family.syncReports) {
+		presets['pip2_pvwpgm'] = buttonPreset(
+			catPip(2),
+			'PIP2 PVW&PGM',
+			'[PIP2]\n——\nPVW&PGM',
+			'pip2_status',
+			{ status: 3 },
+			{ feedbackId: 'pip2_status_active', options: { status: 3 }, style: STYLE_RED },
+		)
+		presets['pip2_source'] = buttonPreset(
+			catPip(2),
+			'PIP2 SOURCE',
+			'[PIP2]\n——\nSOURCE',
+			'pip2_source',
+			{ value: defaultPipSource },
+			undefined,
+			undefined,
+			'pip2_source',
+		)
+		presets['pip2_size'] = buttonPreset(
+			catPip(2),
+			'PIP2 SIZE',
+			'[PIP2]\n——\nSIZE',
+			'pip2_size',
+			{ value: 0 },
+			undefined,
+			undefined,
+			'pip2_size',
+		)
+		presets['pip2_posx'] = buttonPreset(
+			catPip(2),
+			'PIP2 POSX',
+			'[PIP2]\n——\nPOSX',
+			'pip2_posx',
+			{ value: 50 },
+			undefined,
+			undefined,
+			'pip2_posx',
+		)
+		presets['pip2_posy'] = buttonPreset(
+			catPip(2),
+			'PIP2 POSY',
+			'[PIP2]\n——\nPOSY',
+			'pip2_posy',
+			{ value: 50 },
+			undefined,
+			undefined,
+			'pip2_posy',
+		)
+		presets['pip2_shortcut'] = buttonPreset(
+			catPip(2),
+			'PIP2 SHORTCUT',
+			'[PIP2]\n——\nSHORTCUT',
+			'pip2_shortcut',
+			{ value: 0 },
+			undefined,
+			undefined,
+			'pip2_shortcut',
+		)
+	} else {
+		presets['pip2_adjust'] = buttonPreset(catPip(2), 'PIP2 Adjust', '[PIP2]\n——\nADJUST', 'pip2_adjust', {
+			source: defaultPipSource,
+			size: 100,
+			posx: 50,
+			posy: 50,
+		})
+	}
 	statusGroup(catPip(3), 'PIP3', 'pip3_status', 'pip3', 'pip3_status_active')
 	presets['pip3_adjust'] = buttonPreset(catPip(3), 'PIP3 Adjust', '[PIP3]\n——\nADJUST', 'pip3_adjust', {
 		source: defaultPipSource,
@@ -262,6 +408,55 @@ export function UpdatePresets(self: ModuleInstance): void {
 		posx: 50,
 		posy: 50,
 	})
+
+	// ===== POP (0605 only: status + source1/source2 + shortcut) =====
+	if (family.syncReports) {
+		const CAT_POP = 'POP'
+		presets['pop_pvw'] = buttonPreset(
+			CAT_POP,
+			'POP PVW',
+			'[POP]\n——\nPVW',
+			'pop_status',
+			{ status: 1 },
+			{ feedbackId: 'pop_status_active', options: { status: 1 }, style: STYLE_GREEN },
+		)
+		presets['pop_pgm'] = buttonPreset(
+			CAT_POP,
+			'POP PGM',
+			'[POP]\n——\nPGM',
+			'pop_status',
+			{ status: 2 },
+			{ feedbackId: 'pop_status_active', options: { status: 2 }, style: STYLE_RED },
+		)
+		presets['pop_pvwpgm'] = buttonPreset(
+			CAT_POP,
+			'POP PVW&PGM',
+			'[POP]\n——\nPVW&PGM',
+			'pop_status',
+			{ status: 3 },
+			{ feedbackId: 'pop_status_active', options: { status: 3 }, style: STYLE_RED },
+		)
+		presets['pop_source1'] = buttonPreset(
+			CAT_POP,
+			'POP SOURCE 1',
+			'[POP]\n——\nSOURCE 1',
+			'pop_source1',
+			{ value: defaultPipSource },
+			undefined,
+			undefined,
+			'pop_source1',
+		)
+		presets['pop_source2'] = buttonPreset(
+			CAT_POP,
+			'POP SOURCE 2',
+			'[POP]\n——\nSOURCE 2',
+			'pop_source2',
+			{ value: defaultPipSource },
+			undefined,
+			undefined,
+			'pop_source2',
+		)
+	}
 
 	// LUMA / CHROMA / DSK / LOGO (four status keys; each also gets an Adjust button)
 	statusGroup(CAT_LUMA, 'LUMA', 'luma_status', 'luma', 'luma_status_active')
@@ -273,28 +468,160 @@ export function UpdatePresets(self: ModuleInstance): void {
 		clip: isH4K ? 0 : 50,
 		...(isH4K ? {} : { gain: 50 }),
 	})
-	statusGroup(CAT_CHROMA, 'CHROMA', 'chroma_status', 'chroma', 'chroma_status_active')
-	presets['chroma_adjust'] = buttonPreset(CAT_CHROMA, 'CHROMA Adjust', '[CHROMA]\n——\nADJUST', 'chroma_adjust', {
-		size: 100,
-		posx: 50,
-		posy: 50,
-		similarity: 50,
-		smooth: 0,
-		spill: 0,
-		opacity: 100,
-		brightness: 50,
-		contrast: 50,
-		saturation: 50,
-	})
-	statusGroup(CAT_DSK, 'DSK', 'dsk_status', 'dsk', 'dsk_status_active')
-	presets['dsk_adjust'] = buttonPreset(CAT_DSK, 'DSK Adjust', '[DSK]\n——\nADJUST', 'dsk_adjust', { clip: 50, gain: 50 })
-	statusGroup(CAT_LOGO, 'LOGO', 'logo_status', 'logo', 'logo_status_active')
-	presets['logo_adjust'] = buttonPreset(CAT_LOGO, 'LOGO Adjust', '[LOGO]\n——\nADJUST', 'logo_adjust', {
-		posx: 50,
-		posy: 50,
-		size: 10,
-		opacity: 100,
-	})
+	if (family.syncReports) {
+		// 0605 Chroma: PVW / PGM / PVW&PGM status buttons + individual property buttons
+		presets['chroma_pvw'] = buttonPreset(
+			CAT_CHROMA,
+			'CHROMA PVW',
+			'[CHROMA]\n——\nPVW',
+			'chroma_status',
+			{ status: 1 },
+			{ feedbackId: 'chroma_status_active', options: { status: 1 }, style: STYLE_GREEN },
+		)
+		presets['chroma_pgm'] = buttonPreset(
+			CAT_CHROMA,
+			'CHROMA PGM',
+			'[CHROMA]\n——\nPGM',
+			'chroma_status',
+			{ status: 2 },
+			{ feedbackId: 'chroma_status_active', options: { status: 2 }, style: STYLE_RED },
+		)
+		const chromaButtons: Array<{ id: string; label: string; action: string; opts: Record<string, number> }> = [
+			{ id: 'source', label: 'SOURCE', action: 'chroma_source_0605', opts: { value: defaultPipSource } },
+			{ id: 'similarity', label: 'SIMILARITY', action: 'chroma_similarity_0605', opts: { value: 50 } },
+			{ id: 'smooth', label: 'SMOOTH', action: 'chroma_smooth_0605', opts: { value: 0 } },
+			{ id: 'spill', label: 'SPILL', action: 'chroma_spill_0605', opts: { value: 0 } },
+			{ id: 'opacity', label: 'OPACITY', action: 'chroma_opacity_0605', opts: { value: 128 } },
+			{ id: 'brightness', label: 'BRIGHTNESS', action: 'chroma_brightness_0605', opts: { value: 50 } },
+			{ id: 'contrast', label: 'CONTRAST', action: 'chroma_contrast_0605', opts: { value: 50 } },
+			{ id: 'saturation', label: 'SATURATION', action: 'chroma_saturation_0605', opts: { value: 50 } },
+			{ id: 'mask_enable', label: 'MASK ENABLE', action: 'chroma_mask_enable_0605', opts: { value: 0 } },
+			{ id: 'mask_top', label: 'MASK TOP', action: 'chroma_maskTop_0605', opts: { value: 0 } },
+			{ id: 'mask_left', label: 'MASK LEFT', action: 'chroma_maskLeft_0605', opts: { value: 0 } },
+			{ id: 'mask_right', label: 'MASK RIGHT', action: 'chroma_maskRight_0605', opts: { value: 100 } },
+			{ id: 'mask_bottom', label: 'MASK BOTTOM', action: 'chroma_maskBottom_0605', opts: { value: 100 } },
+		]
+		for (const b of chromaButtons) {
+			presets[`chroma_${b.id}`] = buttonPreset(
+				CAT_CHROMA,
+				`CHROMA ${b.label}`,
+				`[CHROMA]\n——\n${b.label}`,
+				b.action,
+				b.opts,
+				undefined,
+				undefined,
+				b.action,
+			)
+		}
+	} else {
+		statusGroup(CAT_CHROMA, 'CHROMA', 'chroma_status', 'chroma', 'chroma_status_active')
+		presets['chroma_adjust'] = buttonPreset(CAT_CHROMA, 'CHROMA Adjust', '[CHROMA]\n——\nADJUST', 'chroma_adjust', {
+			size: 100,
+			posx: 50,
+			posy: 50,
+			similarity: 50,
+			smooth: 0,
+			spill: 0,
+			opacity: 100,
+			brightness: 50,
+			contrast: 50,
+			saturation: 50,
+		})
+	}
+	if (family.syncReports) {
+		// 0605 DSK: PVW / PGM status buttons + individual property buttons
+		presets['dsk_pvw'] = buttonPreset(
+			CAT_DSK,
+			'DSK PVW',
+			'[DSK]\n——\nPVW',
+			'dsk_status',
+			{ status: 1 },
+			{ feedbackId: 'dsk_status_active', options: { status: 1 }, style: STYLE_GREEN },
+		)
+		presets['dsk_pgm'] = buttonPreset(
+			CAT_DSK,
+			'DSK PGM',
+			'[DSK]\n——\nPGM',
+			'dsk_status',
+			{ status: 2 },
+			{ feedbackId: 'dsk_status_active', options: { status: 2 }, style: STYLE_RED },
+		)
+		const dskButtons: Array<{ id: string; label: string; action: string; opts: Record<string, number> }> = [
+			{ id: 'fill_source', label: 'FILL SOURCE', action: 'dsk_fill_source_0605', opts: { value: defaultPipSource } },
+			{ id: 'key_source', label: 'KEY SOURCE', action: 'dsk_key_source_0605', opts: { value: defaultPipSource } },
+			{ id: 'clip', label: 'CLIP', action: 'dsk_clip_0605', opts: { value: 50 } },
+			{ id: 'gain', label: 'GAIN', action: 'dsk_gain_0605', opts: { value: 50 } },
+			{ id: 'invert', label: 'INVERT KEY', action: 'dsk_invert_0605', opts: { value: 0 } },
+			{ id: 'mask_enable', label: 'MASK ENABLE', action: 'dsk_mask_enable_0605', opts: { value: 0 } },
+			{ id: 'mask_top', label: 'MASK TOP', action: 'dsk_maskTop_0605', opts: { value: 0 } },
+			{ id: 'mask_left', label: 'MASK LEFT', action: 'dsk_maskLeft_0605', opts: { value: 0 } },
+			{ id: 'mask_right', label: 'MASK RIGHT', action: 'dsk_maskRight_0605', opts: { value: 100 } },
+			{ id: 'mask_bottom', label: 'MASK BOTTOM', action: 'dsk_maskBottom_0605', opts: { value: 100 } },
+		]
+		for (const b of dskButtons) {
+			presets[`dsk_${b.id}`] = buttonPreset(
+				CAT_DSK,
+				`DSK ${b.label}`,
+				`[DSK]\n——\n${b.label}`,
+				b.action,
+				b.opts,
+				undefined,
+				undefined,
+				b.action,
+			)
+		}
+	} else {
+		statusGroup(CAT_DSK, 'DSK', 'dsk_status', 'dsk', 'dsk_status_active')
+		presets['dsk_adjust'] = buttonPreset(CAT_DSK, 'DSK Adjust', '[DSK]\n——\nADJUST', 'dsk_adjust', {
+			clip: 50,
+			gain: 50,
+		})
+	}
+	if (family.syncReports) {
+		// 0605 LOGO: PVW / PGM status buttons + individual property buttons
+		presets['logo_pvw'] = buttonPreset(
+			CAT_LOGO,
+			'LOGO PVW',
+			'[LOGO]\n——\nPVW',
+			'logo_status',
+			{ status: 1 },
+			{ feedbackId: 'logo_status_active', options: { status: 1 }, style: STYLE_GREEN },
+		)
+		presets['logo_pgm'] = buttonPreset(
+			CAT_LOGO,
+			'LOGO PGM',
+			'[LOGO]\n——\nPGM',
+			'logo_status',
+			{ status: 2 },
+			{ feedbackId: 'logo_status_active', options: { status: 2 }, style: STYLE_RED },
+		)
+		const logoButtons: Array<{ id: string; label: string; action: string; opts: Record<string, number> }> = [
+			{ id: 'posx', label: 'POSITION X', action: 'logo_posx_0605', opts: { value: 50 } },
+			{ id: 'posy', label: 'POSITION Y', action: 'logo_posy_0605', opts: { value: 50 } },
+			{ id: 'size', label: 'SIZE', action: 'logo_size_0605', opts: { value: 10 } },
+			{ id: 'opacity', label: 'OPACITY', action: 'logo_opacity_0605', opts: { value: 100 } },
+		]
+		for (const b of logoButtons) {
+			presets[`logo_${b.id}`] = buttonPreset(
+				CAT_LOGO,
+				`LOGO ${b.label}`,
+				`[LOGO]\n——\n${b.label}`,
+				b.action,
+				b.opts,
+				undefined,
+				undefined,
+				b.action,
+			)
+		}
+	} else {
+		statusGroup(CAT_LOGO, 'LOGO', 'logo_status', 'logo', 'logo_status_active')
+		presets['logo_adjust'] = buttonPreset(CAT_LOGO, 'LOGO Adjust', '[LOGO]\n——\nADJUST', 'logo_adjust', {
+			posx: 50,
+			posy: 50,
+			size: 10,
+			opacity: 100,
+		})
+	}
 
 	// ===== TRANSITIONS group (WIPE1~4 / MIX / DIP / NORMAL / INV / FLIP-FLOP) =====
 	const transButtons: Array<{
@@ -305,6 +632,7 @@ export function UpdatePresets(self: ModuleInstance): void {
 		opts: Record<string, number | string>
 		fbId?: string
 		fbOpts?: Record<string, number>
+		flashKey?: string
 	}> = [
 		{
 			id: 'trans_wipe1',
@@ -391,7 +719,41 @@ export function UpdatePresets(self: ModuleInstance): void {
 			opts: { value: 2 },
 		},
 	]
-	for (const b of transButtons) {
+	// 0605: MIX via 0x0015=2, single wipe, direction buttons Normal / Reverse / Flip-Flop, DIP as RGB
+	const effectiveTransButtons = family.syncReports
+		? transButtons
+				.filter((b) => b.id !== 'trans_wipe2' && b.id !== 'trans_wipe3' && b.id !== 'trans_wipe4')
+				.map((b) => {
+					if (b.id === 'trans_mix') {
+						return {
+							...b,
+							actionId: 'trans_effect_0605',
+							opts: { value: 2 },
+							fbId: undefined,
+							fbOpts: undefined,
+							flashKey: 'trans_effect_0605',
+						}
+					}
+					if (b.id === 'trans_dip') {
+						return {
+							...b,
+							actionId: 'trans_dip_color_0605',
+							opts: { r: 0, g: 0, b: 0 },
+							fbId: undefined,
+							fbOpts: undefined,
+							flashKey: 'trans_dip_color_0605',
+						}
+					}
+					if (b.actionId === 'trans_direction') {
+						const full = `trans_direction|value=${b.opts.value}`
+						return b.id === 'trans_inv'
+							? { ...b, id: 'trans_reverse', text: '[TRANS]\n——\nREVERSE', name: 'TRANS REVERSE', flashKey: full }
+							: { ...b, flashKey: full }
+					}
+					return b
+				})
+		: transButtons
+	for (const b of effectiveTransButtons) {
 		presets[b.id] = buttonPreset(
 			CAT_TRANS,
 			b.name,
@@ -402,7 +764,7 @@ export function UpdatePresets(self: ModuleInstance): void {
 				? { feedbackId: b.fbId, options: b.fbOpts ?? {}, style: b.fbId === 'freeze_active' ? STYLE_RED : STYLE_GREEN }
 				: undefined,
 			DARK,
-			b.actionId,
+			b.flashKey ?? b.actionId,
 		)
 	}
 
@@ -601,41 +963,125 @@ export function UpdatePresets(self: ModuleInstance): void {
 		)
 	}
 
-	// ===== TBAR group (+ / -) =====
-	presets['tbar_up'] = buttonPreset(
-		CAT_TBAR,
-		'T-Bar +',
-		'+',
-		'tbar_move',
-		{ direction: 1, step: 10 },
-		undefined,
-		DARK,
-		'tbar_move',
-	)
-	presets['tbar_down'] = buttonPreset(
-		CAT_TBAR,
-		'T-Bar -',
-		'-',
-		'tbar_move',
-		{ direction: 0, step: 10 },
-		undefined,
-		DARK,
-		'tbar_move',
-	)
-	// Shows the current value only (no action); the text is bound to the tbar_value variable
-	presets['tbar_display'] = {
-		type: 'button',
-		category: CAT_TBAR,
-		name: 'T-Bar Value',
-		style: {
-			text: '$(self:tbar_value)',
-			size: '14',
-			color: WHITE,
-			bgcolor: DARK,
-			show_topbar: false,
-		},
-		steps: [{ down: [], up: [] }],
-		feedbacks: [],
+	// ===== AUDIO Setting group (0605: per-channel independent buttons) =====
+	if (family.syncReports) {
+		const CAT_AUDIO_SET = 'AUDIO Setting'
+		const audioChans: Array<{ key: string; label: string; afv: boolean; line?: boolean; src?: boolean }> = [
+			{ key: 'master', label: 'MASTER', afv: false },
+			{ key: 'mic1', label: 'MIC1', afv: false },
+			{ key: 'mic2', label: 'MIC2', afv: false },
+			{ key: 'sdi1', label: 'SDI1', afv: true },
+			{ key: 'sdi2', label: 'SDI2', afv: true },
+			{ key: 'sdi3', label: 'SDI3', afv: true },
+			{ key: 'sdi4', label: 'SDI4', afv: true },
+			{ key: 'hdmi5', label: 'HDMI5', afv: true },
+			{ key: 'hdmi6', label: 'HDMI6', afv: true },
+			{ key: 'ear', label: 'EAR', afv: false },
+		]
+		const audioSetButtons: Array<{
+			id: string
+			label: string
+			action: string
+			opts: Record<string, number>
+			flashKey?: string
+		}> = []
+		for (const c of audioChans) {
+			audioSetButtons.push({
+				id: `${c.key}_vol`,
+				label: `${c.label} VOLUME`,
+				action: `audio_${c.key}_vol_0605`,
+				opts: { value: 0 },
+			})
+			audioSetButtons.push({
+				id: `${c.key}_en`,
+				label: `${c.label} ENABLE`,
+				action: `audio_${c.key}_en_0605`,
+				opts: { value: 1 },
+			})
+			if (c.afv)
+				audioSetButtons.push({
+					id: `${c.key}_afv`,
+					label: `${c.label} AFV`,
+					action: `audio_${c.key}_afv_0605`,
+					opts: { value: 0 },
+				})
+			if (c.line) {
+				audioSetButtons.push({
+					id: `${c.key}_mic`,
+					label: `${c.label} MIC`,
+					action: `audio_${c.key}_line_0605`,
+					opts: { value: 0 },
+					flashKey: `audio_${c.key}_line_0605|value=0`,
+				})
+				audioSetButtons.push({
+					id: `${c.key}_line`,
+					label: `${c.label} LINE`,
+					action: `audio_${c.key}_line_0605`,
+					opts: { value: 1 },
+					flashKey: `audio_${c.key}_line_0605|value=1`,
+				})
+			}
+			if (c.src)
+				audioSetButtons.push({
+					id: `${c.key}_src`,
+					label: `${c.label} SOURCE`,
+					action: `audio_${c.key}_src_0605`,
+					opts: { value: 0 },
+				})
+		}
+		audioSetButtons.push({ id: 'all_afv', label: 'ALL AFV', action: 'audio_all_afv_0605', opts: { afv: 0 } })
+		audioSetButtons.push({ id: 'delay', label: 'DELAY', action: 'audio_delay_0605', opts: { value: 0 } })
+		for (const b of audioSetButtons) {
+			presets[`audio_set_${b.id}`] = buttonPreset(
+				CAT_AUDIO_SET,
+				`AUDIO ${b.label}`,
+				`[AUDIO]\n——\n${b.label}`,
+				b.action,
+				b.opts,
+				undefined,
+				undefined,
+				b.flashKey ?? b.action,
+			)
+		}
+	}
+
+	// ===== TBAR group (+ / -) ===== (0605 has no T-Bar)
+	if (!family.syncReports) {
+		presets['tbar_up'] = buttonPreset(
+			CAT_TBAR,
+			'T-Bar +',
+			'+',
+			'tbar_move',
+			{ direction: 1, step: 10 },
+			undefined,
+			DARK,
+			'tbar_move',
+		)
+		presets['tbar_down'] = buttonPreset(
+			CAT_TBAR,
+			'T-Bar -',
+			'-',
+			'tbar_move',
+			{ direction: 0, step: 10 },
+			undefined,
+			DARK,
+			'tbar_move',
+		)
+		// Shows the current value only (no action); the text is bound to the tbar_value variable
+		presets['tbar_display'] = {
+			type: 'button',
+			category: CAT_TBAR,
+			name: 'T-Bar Value',
+			style: {
+				text: '$(self:tbar_value)',
+				size: '14',
+				color: WHITE,
+				bgcolor: DARK,
+				show_topbar: false,
+			},
+			steps: [{ down: [], up: [] }],
+			feedbacks: [],
+		}
 	}
 
 	// Drop presets that reference an action not registered for this product (e.g. H4K has no Stream / XLR / PIP2 / PIP3)

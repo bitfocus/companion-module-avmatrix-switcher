@@ -6,11 +6,13 @@ export function UpdateFeedbacks(self: ModuleInstance): void {
 	const feedbacks: Record<string, CompanionBooleanFeedbackDefinition> = {}
 	// N3: option lists follow the active protocol (6 inputs / 4 wipes on 0617, 4 / 3 on H4K)
 	const family = self.getProtocolFamilyInfo()
-	const sourceChoices = (prefix: 'PGM' | 'PVW'): Array<{ id: number; label: string }> => [
-		...Array.from({ length: family.inputCount }, (_, i) => ({ id: i + 1, label: `${prefix}${i + 1}` })),
-		{ id: 0xf0, label: 'Pattern1' },
-		{ id: 0xf1, label: 'Pattern2' },
-	]
+	const sourceChoices = (prefix: 'PGM' | 'PVW'): Array<{ id: number; label: string }> => {
+		const patternKeys = prefix === 'PGM' ? family.keyMap.pgmPattern : family.keyMap.pvwPattern
+		return [
+			...Array.from({ length: family.inputCount }, (_, i) => ({ id: i + 1, label: `${prefix}${i + 1}` })),
+			...patternKeys.map((_, i) => ({ id: 0xf0 + i, label: `Pattern${i + 1}` })),
+		]
+	}
 
 	// Connection status (active while offline -> grey)
 	feedbacks['connection_status'] = {
@@ -91,15 +93,18 @@ export function UpdateFeedbacks(self: ModuleInstance): void {
 			return s.ftbActive && s.blinkOn
 		},
 	}
-	feedbacks['mute_active'] = {
-		name: 'Mute Active (Red blink)',
-		type: 'boolean',
-		defaultStyle: { bgcolor: combineRgb(204, 0, 0), color: combineRgb(255, 255, 255) },
-		options: [],
-		callback: () => {
-			const s = self.getDeviceState()
-			return s.muteActive && s.blinkOn
-		},
+	// 0605 has no MUTE; do not register the feedback for it
+	if (!family.syncReports) {
+		feedbacks['mute_active'] = {
+			name: 'Mute Active (Red blink)',
+			type: 'boolean',
+			defaultStyle: { bgcolor: combineRgb(204, 0, 0), color: combineRgb(255, 255, 255) },
+			options: [],
+			callback: () => {
+				const s = self.getDeviceState()
+				return s.muteActive && s.blinkOn
+			},
+		}
 	}
 
 	// Freeze active (red blinking)
@@ -165,7 +170,7 @@ export function UpdateFeedbacks(self: ModuleInstance): void {
 		},
 	}
 
-	// Stream 1~3 switches (Codec 0x01A0: STREAM_1/2/3_EN, fields 9/10/11) -> yellow on white
+	// Stream switches: 0605 reads 0x00F7 Platform1/2En; other products keep Codec 0x01A0.
 	feedbacks['stream_active'] = {
 		name: 'Stream Active (Yellow)',
 		type: 'boolean',
@@ -175,17 +180,24 @@ export function UpdateFeedbacks(self: ModuleInstance): void {
 				id: 'stream',
 				type: 'dropdown',
 				label: 'Stream',
-				choices: [
-					{ id: 1, label: 'Stream 1' },
-					{ id: 2, label: 'Stream 2' },
-					{ id: 3, label: 'Stream 3' },
-				],
+				choices: family.syncReports
+					? [
+							{ id: 1, label: 'Stream 1' },
+							{ id: 2, label: 'Stream 2' },
+						]
+					: [
+							{ id: 1, label: 'Stream 1' },
+							{ id: 2, label: 'Stream 2' },
+							{ id: 3, label: 'Stream 3' },
+						],
 				default: 1,
 			},
 		],
 		callback: (feedback) => {
-			const n = Number((feedback.options as Record<string, unknown>).stream)
-			return (self.getReportState('codec')[self.getReportFieldIndex('codec', 'Stream' + n + 'Enable')] ?? 0) === 1
+			const stream = Number((feedback.options as Record<string, unknown>).stream)
+			if (family.syncReports) return self.getStreamState(stream) === true
+			// Preserve the original Codec-based feedback for 0617 / S5 / H5.
+			return (self.getReportState('codec')[self.getReportFieldIndex('codec', 'Stream' + stream + 'Enable')] ?? 0) === 1
 		},
 	}
 
@@ -215,22 +227,42 @@ export function UpdateFeedbacks(self: ModuleInstance): void {
 					id: 'status',
 					type: 'dropdown',
 					label: 'Status',
-					choices: [
-						{ id: 0, label: 'OFF' },
-						{ id: 1, label: 'KEY' },
-						{ id: 2, label: 'ON AIR' },
-						{ id: 3, label: 'KEY&ON AIR' },
-					],
+					choices:
+						family.syncReports && cmdKey.startsWith('pip')
+							? [
+									{ id: 0, label: 'OFF' },
+									{ id: 1, label: 'PVW' },
+									{ id: 2, label: 'PGM' },
+									{ id: 3, label: 'PVW&PGM' },
+								]
+							: [
+									{ id: 0, label: 'OFF' },
+									{ id: 1, label: 'KEY' },
+									{ id: 2, label: 'ON AIR' },
+									{ id: 3, label: 'KEY&ON AIR' },
+								],
 					default: 1,
 				},
 			],
 			callback: (feedback) => {
 				const want = Number((feedback.options as Record<string, unknown>).status)
 				const actual = self.getReportState(cmdKey)[self.getReportFieldIndex(cmdKey, fieldName)] ?? -1
+				if (actual < 0) return false
+				// 0605 PIP: Status is a combined value (1=PVW, 2=PGM, 3=PVW&PGM).
+				// PVW / PGM each light when their own bus is active, so Status=3 lights both.
+				if (
+					family.syncReports &&
+					(cmdKey.startsWith('pip') || cmdKey === 'pop' || cmdKey === 'chroma' || cmdKey === 'dsk' || cmdKey === 'logo')
+				) {
+					if (want === 0) return actual === 0
+					return (actual & want) === want
+				}
 				if (actual !== want) return false
 				// OFF only checks Status; a non-OFF state on H4K must also be the active key layer
 				if (want === 0) return true
-				if (!self.getProtocolCommands()['keyType']) return true
+				// H4K only: identify it by the key-press layout, not by the presence of a keyType
+				// command -- 0605 also has keyType (0x0020) but with a different enumeration.
+				if (family.keyPressFormat !== 'keytype') return true
 				const expect = keyTypeOf[cmdKey]
 				if (expect === undefined) return true
 				const current = self.getDeviceState().keyType
@@ -247,10 +279,12 @@ export function UpdateFeedbacks(self: ModuleInstance): void {
 	statusFb('chroma_status_active', 'chroma', 'Status')
 	statusFb('dsk_status_active', 'dsk', 'Status')
 	statusFb('logo_status_active', 'logo', 'Status')
+	statusFb('pop_status_active', 'pop', 'Status')
 
 	// Currently active key module (0x0130, H4K only): PIP / Luma / Chroma / DSK highlight exclusively.
 	// Whichever key layer is selected on the panel lights up - clearer than each Status field.
-	if (self.getProtocolCommands()['keyType']) {
+	// 0605 also declares keyType (0x0020) but never reports 0x0130, so this feedback is H4K-only.
+	if (family.keyPressFormat === 'keytype') {
 		feedbacks['key_type_active'] = {
 			name: 'Key Module Selected (PIP/Luma/Chroma/DSK)',
 			description: 'Active key module (read back from 0x0130, H4K only)',
@@ -280,20 +314,29 @@ export function UpdateFeedbacks(self: ModuleInstance): void {
 	feedbacks['last_action'] = {
 		name: 'Last Action (Flash)',
 		type: 'boolean',
-		defaultStyle: { bgcolor: combineRgb(255, 140, 0), color: combineRgb(0, 0, 0) },
+		defaultStyle: { bgcolor: combineRgb(204, 102, 0), color: combineRgb(255, 255, 255) },
 		options: [
 			{
 				id: 'key',
 				type: 'textinput',
-				label: 'Action key (e.g. set_source|source=5, or key:19 for FTB / key:20 for MUTE / key:33 for Freeze)',
+				label: 'Action key (e.g. set_source|source=pgm5, or key:19 for FTB / key:20 for MUTE / key:33 for Freeze)',
 				default: '',
 				useVariables: true,
 			},
 		],
 		callback: async (feedback, context) => {
-			// N2: the option offers variables, so resolve them before comparing
+			// Resolve variables, then match exact key or prefix (bare actionId catches any option value)
 			const key = await context.parseVariablesInString(String(feedback.options.key ?? ''))
-			return key !== '' && self.getDeviceState().lastAction === key
+			if (key === '') return false
+			const state = self.getDeviceState()
+			const last = state.lastAction
+			if (last !== key && !last.startsWith(key + '|')) return false
+			// Legacy 0605 Stream buttons saved the shared bare key. Isolate them by the button that ran the action.
+			if (family.syncReports && key === 'switch_stream') {
+				const controlId = String(feedback.controlId ?? '')
+				return controlId !== '' && state.lastActionControlId === controlId
+			}
+			return true
 		},
 	}
 

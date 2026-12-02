@@ -1,12 +1,13 @@
-import type { ParamValidMode, ProtocolCommand } from '../features.js'
+import type { ParamValidMode, ProtocolCommand, ProtocolField } from '../features.js'
 
 /** Protocol family: one wire format per family (packet layout / command codes / field order / key map) */
 export type ProtocolFamilyId = 'avm-0605' | 'avm-0617' | 'avm-h4k'
 
-/** Key-press (0x0010) data layout version */
+/** Key-press data layout version (the command code differs per family too) */
 export type KeyPressFormat =
-	| 'index' // 0617: Param_Vaild = parameter index (0=Key_val / 1=T_Bar_val / 2=b_bar_pos) + 2-byte value
-	| 'keytype' // H4K: Param_Vaild bitmask (Bit0=Key_type / Bit1=Key_val) + Key_type(1) + Key_val(2)
+	| 'index' // 0617: cmd 0x0010, Param_Vaild = parameter index (0=Key_val / 1=T_Bar_val / 2=b_bar_pos) + 2-byte value
+	| 'keytype' // H4K: cmd 0x0010, Param_Vaild bitmask (Bit0=Key_type / Bit1=Key_val / Bit2=Key_pos) + Key_type(1) + Key_val(2) + Key_pos(1)
+	| 'keyparam' // 0605: cmd 0x0011, Param_Vaild bitmask (Bit0=Key_type / Bit1=Key_param) + Key_type(1) + Key_param(1)
 
 /** Key value table of a product (fixed inside a family; products may override it) */
 export interface KeyMap {
@@ -20,7 +21,7 @@ export interface KeyMap {
 	mute: number
 	speed1: number
 	speed2: number
-	/** Stream 1~3 keys (empty when the family has no streaming) */
+	/** Panel Stream 1~3 keys (empty on H4K and 0605; 0605 uses dedicated 0x0052 commands) */
 	stream: number[]
 	wipe: number[]
 	mix: number
@@ -63,13 +64,37 @@ export interface StateReportSpec {
 	bBarPos?: { offset: number; size: number }
 }
 
+/**
+ * One module inside an aggregated sync report (0605 only).
+ * A single 0x00Fx command carries several modules back to back, which cannot be
+ * expressed by ProtocolCommand.getFields (that mapping is one command -> one layout).
+ */
+export interface SyncReportSegment {
+	/**
+	 * Command key the segment belongs to; its getFields describe the segment layout.
+	 * An empty key means "skip these bytes" (e.g. the 50-byte version block in 0x00F8),
+	 * which is needed because fields wider than 4 bytes cannot be read as a single number.
+	 */
+	key: string
+	/** Wire-order fields of this segment; the sizes must sum to the bytes it occupies */
+	fields: ProtocolField[]
+}
+
+/** Layout of one aggregated sync/report command (0605: 0x00F0~0x00FA) */
+export interface SyncReportSpec {
+	/** Exact payload size, used to reject short/foreign packets */
+	size: number
+	/** Modules in wire order */
+	segments: SyncReportSegment[]
+}
+
 export interface ProtocolFamily {
 	id: ProtocolFamilyId
 	displayName: string
 	commands: Record<string, ProtocolCommand>
 	/** Param_Vaild encoding used by set commands */
 	paramValidMode: ParamValidMode
-	/** Key-press (0x0010) packet layout version */
+	/** Key-press packet layout version (also decides the command code: 0x0010 or 0x0011) */
 	keyPressFormat: KeyPressFormat
 	/** Key value table */
 	keyMap: KeyMap
@@ -81,7 +106,7 @@ export interface ProtocolFamily {
 	wipeCount: number
 	/** Number of logos */
 	logoCount: number
-	/** Whether streaming is available (requires Codec 0x00A0) */
+	/** Whether Stream 1~3 controls are available */
 	hasStream: boolean
 	/** Byte layout of the 0x0110 state report */
 	stateReport?: StateReportSpec
@@ -89,10 +114,17 @@ export interface ProtocolFamily {
 	tBarMax?: number
 	/**
 	 * Liveness probe command for families without a heartbeat (empty Data).
-	 * Example: H4K has no 0xEEEE heartbeat, so 0x0001 (read version) is used for probing;
-	 * 0617 / 0605 leave this unset and keep using 0xEEEE (with MAC) / 0xFFFF (without MAC).
+	 * Set on H4K (0x0001 read version) and 0605 (0x00FA key snapshot).
+	 * 0617 leaves this unset and keeps using 0xEEEE (with MAC) / 0xFFFF (without MAC).
 	 */
 	probeCommand?: number
+	/**
+	 * Put probeCommand ahead of the 0xEEEE MAC heartbeat when probing liveness.
+	 * Set on 0605 and H4K, whose command sets have no usable 0xEEEE heartbeat: a scanned device
+	 * always carries a MAC, so the MAC priority would make it drop offline after ~15 s.
+	 * Undefined/false on 0617, which keeps the original "MAC present -> 0xEEEE" priority.
+	 */
+	probeOverridesHeartbeat?: boolean
 	/**
 	 * Whether 0x0001/0x0002 keep the 0617 power on/off semantics.
 	 * On H4K, 0x0001 is read-version and 0x0002 is input info, so this must be false.
@@ -149,6 +181,19 @@ export interface ProtocolFamily {
 	 * When off (default), only active reports (Pack_Type=2) are handled, so 0617/0605 are unaffected.
 	 */
 	parseQueryReplies?: boolean
+	/**
+	 * Aggregated sync/report layouts, keyed by CMD (0605 only: 0x00F0~0x00FA).
+	 * When present, a report is split into modules and each module is fed to the normal
+	 * get-report path. Undefined on 0617 / H4K, so their one-to-one report handling is untouched.
+	 */
+	syncReports?: Record<number, SyncReportSpec>
+	/**
+	 * PIP source SET-value mapping (0605 only).
+	 * The UI dropdown ids follow the GET/report enumeration (0=SDI1..7=BLACK),
+	 * but the SET command uses a different order (0=BLACK,1=COLORBAR,2=SDI1..7=HDMI6).
+	 * Index = UI id, value = SET protocol value. Undefined on other families (id is sent directly).
+	 */
+	pipSourceSetMap?: number[]
 }
 
 /**
@@ -161,6 +206,7 @@ export type DeviceFeatureKey =
 	| 'transition' // CUT/AUTO/FTB/WIPE/MIX/DIP/FREEZE/T-Bar
 	| 'stream' // Stream 1~3
 	| 'pip'
+	| 'pop'
 	| 'luma'
 	| 'chroma'
 	| 'dsk'

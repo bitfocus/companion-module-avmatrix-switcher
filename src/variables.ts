@@ -1,6 +1,8 @@
 import type { ModuleInstance } from './main.js'
 
 export function UpdateVariableDefinitions(self: ModuleInstance): void {
+	// 0605 has no T-Bar; omit its variable
+	const hasTBar = !self.getProtocolFamilyInfo().syncReports
 	self.setVariableDefinitions([
 		{ variableId: 'device_model', name: 'Device model' },
 		{ variableId: 'device_ip', name: 'Device IP address and port' },
@@ -23,7 +25,7 @@ export function UpdateVariableDefinitions(self: ModuleInstance): void {
 		{ variableId: 'speed_mode', name: 'SPEED mode (1-2)' },
 		{ variableId: 'ftb_state', name: 'FTB state (OFF/ON)' },
 		{ variableId: 'freeze_state', name: 'Freeze state (OFF/ON)' },
-		{ variableId: 'tbar_value', name: 'T-Bar current value (0-500)' },
+		...(hasTBar ? [{ variableId: 'tbar_value', name: 'T-Bar current value (0-500)' }] : []),
 		// Active key module (0x0130, H4K only): 0=PIP / 1=Luma / 2=Chroma / 3=DSK
 		{ variableId: 'key_type', name: 'Active key module value (0-3, H4K)' },
 		{ variableId: 'key_type_label', name: 'Active key module (PIP/LUMA/CHROMA/DSK)' },

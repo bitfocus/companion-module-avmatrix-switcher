@@ -44,7 +44,7 @@ export const DEVICE_PROFILES: DeviceProfile[] = [
 		modelPrefixes: ['VS0605'],
 		udpDevType: 1,
 		protocolFamily: 'avm-0605',
-		features: [...S6_PLUS_FEATURES],
+		features: [...S6_PLUS_FEATURES.filter((f) => f !== 'luma'), 'pop'],
 	},
 	{
 		id: 'shark-s6-plus',
