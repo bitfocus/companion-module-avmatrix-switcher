@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - **NR1**: plan the move to `@companion-module/base` v2.x (Companion 4.3+ / 5.0+) to gain expression support and the latest module API.
 
-## [1.0.3] - 2026-12-02
+## [1.0.4] - 2026-12-02
 
 Protocol work for SHARK S6 (VS0605E) and SHARK H4K, plus the fixes raised in the v1.0.2 review.
 
