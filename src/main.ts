@@ -289,6 +289,19 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 		})
 	}
 
+	/** Convert the in-memory device list into the persisted form (includes offline entries) */
+	private toSavedDevices(list: DeviceInfo[]): SavedDevice[] {
+		return list.map((d) => ({
+			host: d.host,
+			name: resolveDeviceModel(d.model, d.productType),
+			mac: d.mac,
+			productType: d.productType,
+			udpType: d.udpType,
+			rawModel: d.model,
+			lastSeen: d.lastSeen,
+		}))
+	}
+
 	/**
 	 * Scan the device list on first init, or when no persisted device list exists:
 	 * - results go into discoveredDevices and are persisted to config, so they survive a restart
@@ -317,21 +330,17 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 				return
 			}
 
-			const saved: SavedDevice[] = devices.map((d) => ({
-				host: d.host,
-				name: resolveDeviceModel(d.model),
-				mac: d.mac,
-				productType: d.productType,
-				udpType: d.udpType,
-				rawModel: d.model,
-				lastSeen: d.lastSeen,
-			}))
+			// Persist the merged list: this.discoveredDevices keeps entries the scan did not see (offline)
+			const saved: SavedDevice[] = this.toSavedDevices(this.discoveredDevices)
 
 			// H3: only auto-select a device on first setup (both Device and Target IP empty);
 			// otherwise just refresh the list and keep the selected Device / manual Target IP.
 			const firstSetup = !this.config.device && !this.config.host
 			if (!firstSetup) {
-				const stillOnline = saved.find((d) => d.host === this.config.device)
+				// "Still online" must only consider devices seen by THIS scan; merged offline entries must not refresh the target.
+				// The Target IP is authoritative, so it is matched first (fallback to the Device dropdown value).
+				const stillOnline =
+					devices.find((d) => d.host === this.config.host) ?? devices.find((d) => d.host === this.config.device)
 				const nextConfig: ModuleConfig = { ...this.config, devices: saved }
 				const devicesChanged = JSON.stringify(nextConfig.devices) !== JSON.stringify(this.config.devices)
 				this.config = nextConfig
@@ -341,7 +350,17 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 					// Target still online: refresh the profile (the model may only be known after a scan) and give the new MAC to the heartbeat.
 					// A manual Device Model still wins over the scanned model.
 					const manualProfileId = this.config.manualModel ? this.config.deviceModel : undefined
-					this.applyDeviceProfile(stillOnline.rawModel, stillOnline.productType, manualProfileId)
+					const prevFamilyId = this.protocolFamily.id
+					// Only rebuild when the scanned device is the address the connection actually uses;
+					// otherwise setupConnection() would resolve the profile for a different host.
+					const hostMatches = stillOnline.host === this.config.host
+					this.applyDeviceProfile(stillOnline.model, stillOnline.productType, manualProfileId)
+					if (this.protocolFamily.id !== prevFamilyId && hostMatches) {
+						// The protocol family changed: the existing CommunicationManager still uses the old
+						// family's probeCommand / heartbeatInterval / skipReportDataCallback. Rebuild it.
+						this.reconnect()
+						return
+					}
 					if (this.comm) {
 						this.comm.setTargetDevice(this.discoveredDevices.find((d) => d.host === stillOnline.host))
 						if (this.comm.getStatus()) this.comm.startHeartbeat()
@@ -353,7 +372,7 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 			}
 
 			// First setup: select the first discovered device and write Device and Target IP into the config
-			const target = saved[0]
+			const target = this.toSavedDevices(devices)[0]
 			const nextConfig: ModuleConfig = {
 				...this.config,
 				device: target.host,
@@ -630,7 +649,11 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 			const devices = allDevices.filter((d) => matchDeviceProfile(d.model, d.productType))
 			// M4: when the scan is empty, keep the previous device list so the dropdown / MAC info is not lost
 			if (devices.length > 0) {
-				this.discoveredDevices = devices
+				// Merge instead of replacing: entries the scan did not see stay in the list with their old
+				// lastSeen (shown as [offline] in the Device dropdown, removed by Clear Offline Device History).
+				const merged = new Map<string, DeviceInfo>(this.discoveredDevices.map((d) => [d.host, d]))
+				for (const d of devices) merged.set(d.host, d)
+				this.discoveredDevices = Array.from(merged.values())
 			}
 
 			// Print EVERY device that answered, before filtering, so nothing is hidden
@@ -1479,15 +1502,7 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 
 		// M4: an empty scan keeps the persisted list (a device may just be rebooting)
 		if (devices.length > 0) {
-			const saved: SavedDevice[] = devices.map((d) => ({
-				host: d.host,
-				name: resolveDeviceModel(d.model),
-				mac: d.mac,
-				productType: d.productType,
-				udpType: d.udpType,
-				rawModel: d.model,
-				lastSeen: d.lastSeen,
-			}))
+			const saved: SavedDevice[] = this.toSavedDevices(this.discoveredDevices)
 			const nextConfig: ModuleConfig = { ...this.config, devices: saved }
 			if (JSON.stringify(nextConfig.devices) !== JSON.stringify(this.config.devices)) {
 				this.config = nextConfig
@@ -1499,15 +1514,31 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 			}
 		}
 
-		// Refresh the current target: the selected Device first, then the manually typed Target IP
+		// Refresh the current target: the Target IP is authoritative for the live connection, so it is
+		// matched first; only devices seen by THIS scan count (merged offline entries must not refresh).
 		const current =
-			this.discoveredDevices.find((d) => d.host === this.config.device) ??
-			this.discoveredDevices.find((d) => d.host === this.config.host)
+			devices.find((d) => d.host === this.config.host) ?? devices.find((d) => d.host === this.config.device)
 		if (!current) return
 
 		// A manual Device Model still wins over the scanned model
 		const manualProfileId = this.config.manualModel ? this.config.deviceModel : undefined
+		const prevFamilyId = this.protocolFamily.id
+		// Only rebuild when the scanned device is the address the connection actually uses;
+		// otherwise setupConnection() would resolve the profile for a different host.
+		const hostMatches = current.host === this.config.host
 		this.applyDeviceProfile(current.model, current.productType, manualProfileId)
+		if (this.protocolFamily.id !== prevFamilyId && hostMatches) {
+			// The protocol family changed: tear down and recreate the connection, otherwise the existing
+			// CommunicationManager keeps the old probeCommand / probeOverridesHeartbeat / heartbeatInterval /
+			// skipReportDataCallback (H4K/S6 keep sending 0xEEEE and drop offline; the S6 follow-up poll
+			// never starts).
+			this.reconnect()
+			this.log(
+				'info',
+				`[Scan] Current target ${current.host} refreshed: profile ${this.deviceProfile.id}, connection rebuilt`,
+			)
+			return
+		}
 		if (this.comm) {
 			this.comm.setTargetDevice(current)
 			if (this.comm.getStatus()) this.comm.startHeartbeat()

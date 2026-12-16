@@ -10,6 +10,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - **NR1**: plan the move to `@companion-module/base` v2.x (Companion 4.3+ / 5.0+) to gain expression support and the latest module API.
 
+## [1.1.1] - 2026-12-16
+
+Fixes the follow-up review of v1.1.0.
+
+### Fixed
+
+- **Manual scan / protocol family**: when a manual scan switches the protocol family, the connection is now torn down and recreated, so the new family's probe command, heartbeat priority/interval and report handling take effect (H4K / S6 no longer keep sending `0xEEEE` and the S6 follow-up poll starts). The rebuild only happens when the scanned device is the configured Target IP, so the profile cannot fall back to the default for another host.
+- **Scan list merge**: a scan that finds a device now merges into the existing device list instead of replacing it; unseen entries keep their old `lastSeen` and stay labelled `[offline]` until Clear Offline Device History. The merged list is persisted, and the target refresh only considers devices seen by the current scan.
+
 ## [1.1.0] - 2026-12-02
 
 Protocol work for SHARK S6 (VS0605E) and SHARK H4K, plus the fixes raised in the v1.0.2 and v1.0.3 reviews. Minor bump, because the SHARK S6 gains its own protocol family and command set.
