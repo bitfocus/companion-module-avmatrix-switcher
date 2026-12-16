@@ -10,9 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - **NR1**: plan the move to `@companion-module/base` v2.x (Companion 4.3+ / 5.0+) to gain expression support and the latest module API.
 
-## [1.0.4] - 2026-12-02
+## [1.1.0] - 2026-12-02
 
-Protocol work for SHARK S6 (VS0605E) and SHARK H4K, plus the fixes raised in the v1.0.2 review.
+Protocol work for SHARK S6 (VS0605E) and SHARK H4K, plus the fixes raised in the v1.0.2 and v1.0.3 reviews. Minor bump, because the SHARK S6 gains its own protocol family and command set.
 
 ### Added
 
@@ -41,12 +41,18 @@ Protocol work for SHARK S6 (VS0605E) and SHARK H4K, plus the fixes raised in the
 - **L2**: parsed `[Report]` traffic is logged at `debug`, and the per-packet / bind / broadcast scan lines were lowered as well; the tally, discovered devices and warnings are now the only scan output at `info`.
 - **L4**: the Device Model field uses `isVisibleExpression` instead of the deprecated `isVisible` function, which API 2.0 ignores.
 - **H1**: all source comments are English again, and the reference to a documentation file that is not shipped with the module was removed.
+- **Scan log levels**: the per-packet line, the scan banner, the interface / NIC dump, the raw discovery list and the per-device "discovered" lines are `debug` again, and the supported-device list is no longer printed twice; `info` keeps the tally, the warnings and one list of found devices.
+- **POP buttons**: removed the temporary raw-hex diagnostic that logged every POP command at `info`.
+- **SHARK S6 polling**: the PIP / Chroma / DSK / Audio / Stream follow-up queries no longer run on every 2 s 0x00FA reply; they run on a 10 s timer and when the 0x00FA snapshot changes, so an idle connection stays at the 0x00FA heartbeat only.
+- **Help page**: added the SHARK S6 differences (no MUTE / T-Bar, Stream 1-2 only, PIP PVW / PGM, POP instead of LUMA, audio in dB) and the device list notes (`[offline]` labels and Clear Offline Device History).
 
 ### Notes
 
 - `avm-0617` (SHARK S6 PLUS / S5 / H5) keeps its protocol tables, key map, presets and behaviour unchanged; every new code path is gated by the active protocol family.
 
-### Review follow-up (v1.0.2 review)
+### Review follow-up
+
+v1.0.2 review:
 
 | ID     | Issue                                                                       | Key change                                                     |
 | ------ | --------------------------------------------------------------------------- | -------------------------------------------------------------- |
@@ -58,6 +64,16 @@ Protocol work for SHARK S6 (VS0605E) and SHARK H4K, plus the fixes raised in the
 | L2     | parsed `[Report]` traffic logged at `info`                                  | lowered to `debug` (scan per-packet lines too)                 |
 | L4     | deprecated `isVisible` function on the Device Model field                   | `isVisibleExpression: '!!$(options:manualModel)'`              |
 | M1     | manual "Scan Network for Devices" only logged its result                    | persists `config.devices` + refreshes the target profile / MAC |
+
+v1.0.3 review:
+
+| ID   | Issue                                                       | Key change                                                        |
+| ---- | ----------------------------------------------------------- | ----------------------------------------------------------------- |
+| Ver. | new model support needs a minor bump; tag lived on the fork | v1.1.0, tag from the Bitfocus repository                          |
+| Scan | per-packet / NIC / raw list lines back at `info`            | back to `debug`, one info-level device list                       |
+| POP  | raw-hex diagnostic logged on every POP press                | removed                                                           |
+| S6   | six extra queries on every 2 s 0x00FA reply                 | 10 s timer + on snapshot change, idle keeps 0x00FA only           |
+| HELP | no SHARK S6 section, no device-list notes                   | S6 differences + `[offline]` / Clear Offline Device History notes |
 
 ## [1.0.2] - 2026-11-09
 

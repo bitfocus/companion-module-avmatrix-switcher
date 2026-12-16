@@ -32,6 +32,13 @@ interface ActionFlashContext {
 	controlId?: string
 }
 
+/**
+ * 0605 only: interval of the follow-up poll for the modules the 0x00FA key snapshot does not carry
+ * (PIP1 / PIP2 / Chroma / DSK / Audio / Stream). The 0x00FA heartbeat itself runs every 2 s, so
+ * polling six extra commands on every reply would keep an idle connection at ~3.5 packets/s.
+ */
+const SYNC_FOLLOWUP_INTERVAL_MS = 10_000
+
 export interface DeviceState {
 	pgmSource: number
 	pvwSource: number
@@ -121,6 +128,9 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 	private flashKeyContext = new AsyncLocalStorage<ActionFlashContext>()
 	// Serialise Stream toggles so rapid clicks cannot calculate the master state from stale platform values
 	private streamToggleQueue: Promise<void> = Promise.resolve()
+	// 0605 only: slow follow-up poll timer and its in-flight guard (see scheduleSyncFollowUp)
+	private syncFollowUpTimer: ReturnType<typeof setInterval> | undefined
+	private syncFollowUpPending = false
 
 	constructor(internal: unknown) {
 		super(internal)
@@ -606,8 +616,10 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 		this.scanner = scanner
 
 		try {
+			// The info-level scan summary is the tally (communication.ts) and the "Discovery finished"
+			// list below; the start line and the supported-device list stay at debug.
 			this.log(
-				'info',
+				'debug',
 				`[Scan] Starting UDP broadcast discovery (port ${DEVICE_PORT}, target 255.255.255.255). Configured Target IP = ${this.config?.host || '(none)'}`,
 			)
 			// Mark the scan window: any reply timestamped from here on counts as "seen by this scan"
@@ -664,10 +676,11 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 				return []
 			}
 
-			this.log('info', `[Scan] Found ${devices.length} supported device(s):`)
+			// Already listed at info above; the supported-only list would duplicate it
+			this.log('debug', `[Scan] Found ${devices.length} supported device(s):`)
 			for (const device of devices) {
 				this.log(
-					'info',
+					'debug',
 					`[Scan]   ${device.host} -> model="${device.model}" (${resolveDeviceModel(device.model, device.productType)})`,
 				)
 			}
@@ -740,9 +753,12 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 					this.updateBlink()
 					// Query one round of device state (H4K has no full 0x0110 report)
 					void this.queryDeviceState()
+					// 0605 only: start the slow follow-up poll for PIP / Chroma / DSK / Audio / Stream
+					this.startSyncFollowUp()
 				} else {
 					this.log('warn', `Connection status: ${status} - ${message || 'unknown'}`)
 					this.setVariableValues({ connection_status: 'Disconnected' })
+					this.stopSyncFollowUp()
 					// M6: do not clear presets on a temporary disconnect, so the preset area does not vanish
 				}
 			},
@@ -775,6 +791,7 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 			this.comm = undefined
 		}
 		this.connectedHost = undefined
+		this.stopSyncFollowUp()
 		if (this.blinkTimer) {
 			clearInterval(this.blinkTimer)
 			this.blinkTimer = undefined
@@ -842,13 +859,6 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 			.join(' ')
 		const validInfo = LOG_RAW_PACKETS ? `, valid=0x${data.readUInt32BE(0).toString(16)}` : ''
 		this.log('debug', `[Set] ${label} -> ${detail} (cmd=0x${cmd.set.toString(16).padStart(4, '0')}${validInfo})`)
-		// Temporary diagnostic: dump raw hex for POP commands so the user can verify the wire format
-		if (commandKey === 'pop') {
-			this.log(
-				'info',
-				`[Set] ${label} cmd=0x${cmd.set.toString(16).padStart(4, '0')} data=${data.toString('hex')} (${detail})`,
-			)
-		}
 		const ok = await this.comm.sendCommand(cmd.set, data)
 		const flashContext = this.flashKeyContext.getStore()
 		if (ok && flashAction && flashContext) this.flash(flashContext.key, flashContext.controlId)
@@ -1230,14 +1240,53 @@ export class ModuleInstance extends InstanceBase<ModuleConfig> {
 			freeze_state: still === 1 ? 'ON' : 'OFF',
 		})
 
-		// The device may not actively report 0x00F1 on panel changes; piggyback on the
-		// 2 s heartbeat to refresh PIP status so feedbacks follow the device.
-		this.schedule(() => void this.queryPipOnce(1), 100)
-		this.schedule(() => void this.queryPipOnce(2), 250)
-		this.schedule(() => void this.queryChromaOnce(), 400)
-		this.schedule(() => void this.queryDskOnce(), 550)
-		this.schedule(() => void this.queryAudioOnce(), 700)
-		this.schedule(() => void this.queryStreamOnce(), 850)
+		// The device may not actively report 0x00F1 on panel changes. Refresh the other modules
+		// when the snapshot changed; the slow follow-up timer covers panel changes that leave
+		// 0x00FA untouched, so an idle connection keeps polling 0x00FA only.
+		if (sourceChanged || blinkChanged) this.scheduleSyncFollowUp()
+	}
+
+	/** 0605 only: start the slow follow-up poll while the connection is online */
+	private startSyncFollowUp(): void {
+		if (!this.protocolFamily.syncReports) return
+		this.stopSyncFollowUp()
+		this.syncFollowUpTimer = setInterval(() => this.scheduleSyncFollowUp(), SYNC_FOLLOWUP_INTERVAL_MS)
+	}
+
+	/** 0605 only: stop the follow-up poll (offline, reconnect, destroy) */
+	private stopSyncFollowUp(): void {
+		if (this.syncFollowUpTimer) {
+			clearInterval(this.syncFollowUpTimer)
+			this.syncFollowUpTimer = undefined
+		}
+		this.syncFollowUpPending = false
+	}
+
+	/**
+	 * 0605 only: query the modules the 0x00FA key snapshot does not carry
+	 * (PIP1 / PIP2 / Chroma / DSK / Audio / Stream), staggered so the replies do not collide.
+	 * Guarded, so a slow timer tick and a snapshot change never stack two rounds.
+	 */
+	private scheduleSyncFollowUp(): void {
+		if (!this.protocolFamily.syncReports || this.syncFollowUpPending) return
+		this.syncFollowUpPending = true
+		const steps: Array<() => Promise<void>> = [
+			async () => this.queryPipOnce(1),
+			async () => this.queryPipOnce(2),
+			async () => this.queryChromaOnce(),
+			async () => this.queryDskOnce(),
+			async () => this.queryAudioOnce(),
+			async () => this.queryStreamOnce(),
+		]
+		steps.forEach((run, i) =>
+			this.schedule(
+				() => {
+					void run()
+					if (i === steps.length - 1) this.syncFollowUpPending = false
+				},
+				100 + i * 150,
+			),
+		)
 	}
 
 	/** Split a reply into fields by size and store it in reportState (GET layout may differ from SET) */

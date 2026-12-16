@@ -504,12 +504,14 @@ export class CommunicationManager {
 		const scanPort = this.options.scanPort || 7000
 		const interfaceAddrs = this.getInterfaceAddresses()
 
-		this.log('info', '========================================')
-		this.log('info', '[Scan] Starting device discovery')
-		this.log('info', `[Scan] Scan port: ${scanPort}, broadcast target: 255.255.255.255, rounds: 4 (1s apart)`)
-		this.log('info', `[Scan] Detected ${interfaceAddrs.length} IPv4 interface(s):`)
+		// Banner, interface list and NIC detail are debug: main.ts prints the info-level scan start
+		// line and one list of found devices; the tally and the warnings stay at info as well.
+		this.log('debug', '========================================')
+		this.log('debug', '[Scan] Starting device discovery')
+		this.log('debug', `[Scan] Scan port: ${scanPort}, broadcast target: 255.255.255.255, rounds: 4 (1s apart)`)
+		this.log('debug', `[Scan] Detected ${interfaceAddrs.length} IPv4 interface(s):`)
 		for (const iface of interfaceAddrs) {
-			this.log('info', `[Scan]   [${iface.iface}] ${iface.address}`)
+			this.log('debug', `[Scan]   [${iface.iface}] ${iface.address}`)
 		}
 		// Extra NIC detail (netmask + subnet-directed broadcast) to diagnose broadcast reachability
 		for (const [name, addrs] of Object.entries(os.networkInterfaces())) {
@@ -517,7 +519,7 @@ export class CommunicationManager {
 			for (const a of addrs) {
 				if (a.family !== 'IPv4' || a.internal) continue
 				this.log(
-					'info',
+					'debug',
 					`[Scan]   NIC [${name}] ${a.address} netmask=${a.netmask} cidr=${a.cidr ?? '?'} subnet-broadcast=${directedBroadcastOf(a.address, a.netmask)}`,
 				)
 			}
@@ -525,7 +527,7 @@ export class CommunicationManager {
 		if (interfaceAddrs.length === 0) {
 			this.log('error', '[Scan] No valid IPv4 network interfaces found!')
 		}
-		this.log('info', '========================================')
+		this.log('debug', '========================================')
 
 		this.discoveredDevices.clear()
 
@@ -555,10 +557,10 @@ export class CommunicationManager {
 					const detail = Array.from(otherCmds.entries())
 						.map(([c, n]) => `0x${c.toString(16).padStart(4, '0')}x${n}`)
 						.join(', ')
-					this.log('info', `[Scan] Non-discovery CMDs seen: ${detail}`)
+					this.log('debug', `[Scan] Non-discovery CMDs seen: ${detail}`)
 				}
 				if (seenHosts.size > 0) {
-					this.log('info', `[Scan] Hosts that sent anything: ${Array.from(seenHosts).join(', ')}`)
+					this.log('debug', `[Scan] Hosts that sent anything: ${Array.from(seenHosts).join(', ')}`)
 				}
 				if (stats.received === 0) {
 					this.log(
@@ -594,10 +596,11 @@ export class CommunicationManager {
 				const onMessage = (msg: Buffer, rinfo: dgram.RemoteInfo) => {
 					stats.received++
 					seenHosts.add(rinfo.address)
-					// Log EVERY packet at info level, including ones about to be rejected, so a
-					// silent drop can never hide a responding device again.
+					// Per-packet line stays at debug: a scan is 4 broadcast rounds per interface, so every
+					// device answers several times. The tally and the single device list (main.ts) are the
+					// info-level summary.
 					this.log(
-						'info',
+						'debug',
 						`[Scan] Packet #${stats.received} from ${rinfo.address}:${rinfo.port} - ${summarizePacket(msg)}`,
 					)
 					if (LOG_RAW_PACKETS) this.log('debug', `[Scan] Response hex: ${msg.toString('hex')}`)
@@ -677,9 +680,9 @@ export class CommunicationManager {
 
 					const deviceKey = device.sn || rinfo.address
 					if (!this.discoveredDevices.has(deviceKey)) {
-						// First discovery: info level so every scanned device is visible in the log
+						// Per-device detail stays at debug; main.ts prints the single info-level device list
 						this.log(
-							'info',
+							'debug',
 							`[Scan] Device discovered: host=${device.host} model="${device.model}" productType=${device.productType} name="${device.name}" mac=${device.mac} sn="${device.sn}" udpType=${device.udpType}`,
 						)
 					} else {
@@ -791,18 +794,19 @@ export class CommunicationManager {
 						// Last round sent; wait for replies before finishing
 						if (sentCount >= sockets.length && currentScan === maxScans) {
 							this.scanLater(() => {
-								this.log('info', '========================================')
+								// Raw discovery list at debug; main.ts prints the info-level device list
+								this.log('debug', '========================================')
 								this.log(
-									'info',
+									'debug',
 									`[Scan] Discovery complete - ${this.discoveredDevices.size} device(s) in the raw discovery list`,
 								)
 								for (const [key, dev] of this.discoveredDevices) {
 									this.log(
-										'info',
+										'debug',
 										`[Scan]   [${key}] model="${dev.model}" productType=${dev.productType} (${getProductTypeName(dev.productType)}) name="${dev.name}" mac=${dev.mac} at ${dev.host}:${dev.port}`,
 									)
 								}
-								this.log('info', '========================================')
+								this.log('debug', '========================================')
 
 								for (const s of sockets) {
 									try {
