@@ -653,8 +653,7 @@ function registerChromaActions(self: ModuleInstance, actions: CompanionActionDef
 		chromaAdjustOptions.push(slider('maskBottom', 'Mask Bottom', 0, 100, 100))
 	actions['chroma_adjust'] = {
 		name: 'CHROMA Adjust',
-		description:
-			'CHROMA Size/Pos/Angle/Tolerance/Softness/Clip/Correction/RGB/Mask (0617: Similarity/Smooth/Spill/Opacity)',
+		description: 'CHROMA Size/Pos/Angle/Tolerance/Softness/Clip/Correction/RGB/Mask (Similarity/Smooth/Spill/Opacity)',
 		options: chromaAdjustOptions,
 		callback: async (event) => {
 			const o = event.options
@@ -1274,7 +1273,7 @@ function register0605Actions(self: ModuleInstance, actions: CompanionActionDefin
 	// Layer on/off: 0x0020 Key_type + Key_status must be sent together
 	actions['key_status_0605'] = {
 		name: 'Key Layer Status',
-		description: 'Set a key layer to PVW or PGM (0x0020). 0605 has no Status field in the layer commands.',
+		description: 'Set a key layer to PVW or PGM (0x0020). SHARK S6 has no Status field in the layer commands.',
 		options: [
 			{ type: 'dropdown', id: 'layer', label: 'Layer', choices: CCP_0605_LAYER_CHOICES, default: 1 },
 			{ type: 'dropdown', id: 'status', label: 'Status', choices: CCP_0605_KEY_STATUS_CHOICES, default: 1 },

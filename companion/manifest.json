@@ -4,7 +4,7 @@
 	"id": "avmatrix-switcher",
 	"name": "Avmatrix Switcher",
 	"shortname": "avmatrix",
-	"description": "Control Avmatrix switchers over UDP",
+	"description": "Control Avmatrix switchers from Companion",
 	"version": "0.0.0",
 	"license": "MIT",
 	"repository": "git+https://github.com/bitfocus/companion-module-avmatrix-switcher.git",

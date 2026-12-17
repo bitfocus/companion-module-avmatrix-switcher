@@ -10,6 +10,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - **NR1**: plan the move to `@companion-module/base` v2.x (Companion 4.3+ / 5.0+) to gain expression support and the latest module API.
 
+## [1.1.2] - 2026-12-17
+
+Documentation and presentation update only; no protocol, action, feedback, preset or configuration behaviour changes.
+
+### Changed
+
+- **Module description**: now reads "Control Avmatrix switchers from Companion" in the manifest template, built manifest and package description.
+- **Help page**: rewritten as a user-facing product guide (features, model notes, getting started, configuration and troubleshooting) and no longer includes protocol, port, command or logging details.
+- **Product naming**: internal product codes are no longer shown in public docs (README, CHANGELOG, HELP) or Companion UI text (action descriptions, protocol family display names); public model names such as SHARK S6 / SHARK S6 PLUS / S5 / H5 / H4K / H4K PLUS are used instead.
+
 ## [1.1.1] - 2026-12-16
 
 Fixes the follow-up review of v1.1.0.
@@ -21,11 +31,11 @@ Fixes the follow-up review of v1.1.0.
 
 ## [1.1.0] - 2026-12-02
 
-Protocol work for SHARK S6 (VS0605E) and SHARK H4K, plus the fixes raised in the v1.0.2 and v1.0.3 reviews. Minor bump, because the SHARK S6 gains its own protocol family and command set.
+Protocol work for SHARK S6 and SHARK H4K, plus the fixes raised in the v1.0.2 and v1.0.3 reviews. Minor bump, because the SHARK S6 gains its own protocol family and command set.
 
 ### Added
 
-- **SHARK S6 (VS0605E)**: the S6 now uses its own protocol family (`avm-0605`) instead of the S6 PLUS command set - dedicated PGM / PVW source commands (0x0012 / 0x0013), transitions (effect + wipe style / direction / softness + Dip colour), PIP1 / PIP2 and POP, Chroma, DSK, LOGO, the 0x00F0~0x00FA aggregated reports, and queries for the key snapshot / Stream / PIP state right after connecting.
+- **SHARK S6**: the S6 now uses its own protocol family instead of the S6 PLUS command set - dedicated PGM / PVW source commands (0x0012 / 0x0013), transitions (effect + wipe style / direction / softness + Dip colour), PIP1 / PIP2 and POP, Chroma, DSK, LOGO, the 0x00F0~0x00FA aggregated reports, and queries for the key snapshot / Stream / PIP state right after connecting.
 - **Per-channel audio for SHARK S6**: MASTER / MIC1 / MIC2 / SDI1~4 / HDMI5~6 / EAR buttons (enable, volume, AFV, line mode, earphone source), All AFV and the public-channel delay; the UI works in -60~+12 dB and the module converts it to the 0~72 protocol value.
 - **Stream 1 / 2 platform switches for SHARK S6** through the dedicated 0x0052 command (the generic STREAM panel key is not used on this model).
 - **POP group** (status, source 1 / 2, shortcut); SHARK S6 exposes POP in place of LUMA.
@@ -43,7 +53,7 @@ Protocol work for SHARK S6 (VS0605E) and SHARK H4K, plus the fixes raised in the
 
 ### Fixed
 
-- **H4K heartbeat**: a scanned device carries a MAC, so the 0xEEEE heartbeat was used even though H4K never answers it - the device dropped offline after ~15 s and every key press was rejected. H4K now probes with 0x0001 (as 0605 does with 0x00FA); `avm-0617` keeps the original MAC → 0xEEEE priority.
+- **H4K heartbeat**: a scanned device carries a MAC, so the 0xEEEE heartbeat was used even though H4K never answers it - the device dropped offline after ~15 s and every key press was rejected. H4K now probes with 0x0001 (as the SHARK S6 does with 0x00FA); the SHARK S6 PLUS / S5 / H5 family keeps the original MAC → 0xEEEE priority.
 - **Scan socket**: the discovery bind callback now guards `address()` / `setBroadcast()`, so a socket closed by a timeout or an abort can no longer throw synchronously and crash the module.
 - **M1**: "Scan Network for Devices" now persists `config.devices` and refreshes the profile / MAC of the current target (the selected Device first, then the typed Target IP) instead of only logging the result.
 - **L1**: the Last Action (Flash) example key now uses the real format (`set_source|source=pgm5`).
@@ -57,7 +67,7 @@ Protocol work for SHARK S6 (VS0605E) and SHARK H4K, plus the fixes raised in the
 
 ### Notes
 
-- `avm-0617` (SHARK S6 PLUS / S5 / H5) keeps its protocol tables, key map, presets and behaviour unchanged; every new code path is gated by the active protocol family.
+- SHARK S6 PLUS / S5 / H5 keep their protocol tables, key map, presets and behaviour unchanged; every new code path is gated by the active protocol family.
 
 ### Review follow-up
 
@@ -91,7 +101,7 @@ Fixes for the issues raised in the v1.0.1 review.
 ### Fixed
 
 - **H2**: wrap the 16-bit packet index (and the 32-bit session id) so commands keep working after 65,535 packets.
-- **Manual IP**: added a "Manual Device Model" switch (off by default, so the scan is always used). When enabled, the selected model always wins over the scan result; this fixes a typed Target IP that cannot be discovered falling back to the S6 PLUS (0617) protocol, which made every action fail silently on a SHARK H4K. A warning is logged when the switch is on without a model.
+- **Manual IP**: added a "Manual Device Model" switch (off by default, so the scan is always used). When enabled, the selected model always wins over the scan result; this fixes a typed Target IP that cannot be discovered falling back to the S6 PLUS protocol, which made every action fail silently on a SHARK H4K. A warning is logged when the switch is on without a model.
 - **M1**: restart the heartbeat when the device comes back, so a later dropout is still detected.
 - **L1**: keep the active scanner on the instance and abort a running scan (timers and sockets) from `destroy()` / `disconnect()`.
 - **Scan timeout**: the 10 s safety timeout now aborts through `abortScan()` (sets the abort flag, clears round timers and closes sockets), and `sendScan()` catches synchronous `dgram` errors, so a late round can no longer send on a closed socket and crash the module.
@@ -114,7 +124,7 @@ Fixes for the issues raised in the v1.0.1 review.
 
 ### Notes
 
-- Outside the H4K family, behaviour is kept equivalent for `avm-0617` (SHARK S6 PLUS / S5 / H5) and `avm-0605` (SHARK S6).
+- Outside the H4K family, behaviour is kept equivalent for SHARK S6 PLUS / S5 / H5 and SHARK S6.
 - v1.0.0 N2 (zero-width characters ordering the preset categories) is intentionally kept.
 
 ## [1.0.1] - 2026-11-02
@@ -155,7 +165,7 @@ Fixes for the issues raised in the `companion-module-avmatrix-switcher v1.0.0` r
 ### Notes
 
 - **N2** (zero-width characters ordering preset categories): **intentionally kept**. Removing it would make the preset group order depend on Companion's rendering and risk a regression, so it is left unchanged.
-- No network or lifecycle change touched the protocol command tables, key maps or state layouts of `avm-0617` (SHARK S6 PLUS / S5 / H5) or `avm-0605` (SHARK S6); the old families behave exactly as before.
+- No network or lifecycle change touched the protocol command tables, key maps or state layouts of SHARK S6 PLUS / S5 / H5 or SHARK S6; the old families behave exactly as before.
 
 ### Review follow-up
 
@@ -192,7 +202,7 @@ Fixes for the issues raised in the `companion-module-avmatrix-switcher v1.0.0` r
 
 - First release.
 - Control Avmatrix switchers over UDP (port 7000).
-- Support for SHARK S6 (VS0605) and SHARK S6 PLUS (VS0617), plus other models using the same UDP protocol.
+- Support for SHARK S6 and SHARK S6 PLUS, plus other models using the same UDP protocol.
 - Automatic device discovery via UDP broadcast, with a manually typed Target IP for other subnets.
 - Actions, feedbacks and presets for PGM / PVW sources, CUT / AUTO / FTB / MUTE, PIP / LUMA / CHROMA / DSK / LOGO, transitions (WIPE) and T-Bar.
 - State follows the device reports, so button feedback also updates when the hardware panel is used.

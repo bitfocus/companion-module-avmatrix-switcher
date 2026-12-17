@@ -304,7 +304,7 @@ const CCP_0605_SYNC_REPORTS: Record<number, SyncReportSpec> = {
 export const PROTOCOL_FAMILIES: Record<ProtocolFamilyId, ProtocolFamily> = {
 	'avm-0617': {
 		id: 'avm-0617',
-		displayName: 'AVM CCP (0617)',
+		displayName: 'AVM CCP (SHARK S6 PLUS / S5 / H5)',
 		commands: PROTOCOL_COMMANDS,
 		paramValidMode: 'index',
 		keyPressFormat: 'index',
@@ -363,7 +363,7 @@ export const PROTOCOL_FAMILIES: Record<ProtocolFamilyId, ProtocolFamily> = {
 	},
 	'avm-0605': {
 		id: 'avm-0605',
-		displayName: 'AVM CCP (0605 standalone protocol)',
+		displayName: 'AVM CCP (SHARK S6)',
 		commands: CCP_0605_PROTOCOL_COMMANDS,
 		// 4-byte bitmask + fixed full field layout, identical encoding to H4K
 		paramValidMode: 'bitmask',

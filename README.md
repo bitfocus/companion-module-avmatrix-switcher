@@ -2,6 +2,15 @@
 
 Bitfocus Companion module for Avmatrix switchers, controlled over UDP.
 
+Supported models:
+
+- SHARK S6
+- SHARK S6 PLUS
+- SHARK S5
+- SHARK H5
+- SHARK H4K
+- SHARK H4K PLUS
+
 See [HELP.md](./companion/HELP.md) and [LICENSE](./LICENSE)
 
 ## Getting started
